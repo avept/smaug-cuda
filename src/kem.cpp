@@ -6,6 +6,7 @@
 #include "smaug/crypto/hash.hpp"
 #include "smaug/level.hpp"
 #include "smaug/secure.hpp"
+#include "smaug/workspace.hpp"
 
 #include <cstring>
 #include <limits>
@@ -203,8 +204,8 @@ Result<SharedSecret> decapsulate(const SecretKey& secret_key, const PublicKey& p
   }
 }
 
-Result<std::vector<KeyPair>> keygen_batch(Level level, Backend backend, std::size_t count,
-                                          RandomBytes& randomness) {
+Result<std::vector<KeyPair>> keygen_batch(Level level, Backend backend, std::size_t count, RandomBytes& randomness,
+                                          ComputeWorkspace& workspace) {
   if (count == 0) {
     return Result<std::vector<KeyPair>>::success({});
   }
@@ -215,31 +216,47 @@ Result<std::vector<KeyPair>> keygen_batch(Level level, Backend backend, std::siz
   if (!backend_available(backend)) {
     return Result<std::vector<KeyPair>>::failure(Errc::BackendUnavailable, std::string(backend_name(backend)));
   }
-  std::vector<KemCoins> coins(count);
+  std::vector<std::array<std::uint8_t, 32>> seeds(count);
+  std::vector<std::array<std::uint8_t, 32>> rejection(count);
   try {
     for (std::size_t i = 0; i < count; ++i) {
-      randomness.fill(coins[i].seed);
-      randomness.fill(coins[i].rejection);
+      randomness.fill(seeds[i]);
+      randomness.fill(rejection[i]);
     }
   } catch (const CryptoFailure& failure) {
     return Result<std::vector<KeyPair>>::failure(Errc::CryptoFailure, failure.what());
   }
-  std::vector<KeyPair> keys;
-  keys.reserve(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    auto key = keygen_deterministic(level, backend, coins[i]);
-    secure_clear(coins[i].seed.data(), coins[i].seed.size());
-    secure_clear(coins[i].rejection.data(), coins[i].rejection.size());
-    if (!key.ok()) {
-      return Result<std::vector<KeyPair>>::failure(key.status());
+  WorkspaceBinding binding(workspace);
+  std::vector<std::vector<std::uint8_t>> public_keys;
+  std::vector<std::vector<std::uint8_t>> secret_keys;
+  try {
+    const Status status = pke_keygen_batch(level, backend, seeds, public_keys, secret_keys);
+    if (!status.ok()) {
+      return Result<std::vector<KeyPair>>::failure(status);
     }
-    keys.push_back(std::move(key.value()));
+  } catch (const CryptoFailure& failure) {
+    return Result<std::vector<KeyPair>>::failure(Errc::CryptoFailure, failure.what());
+  }
+  std::vector<KeyPair> keys(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    keys[i].public_key.level = level;
+    keys[i].secret_key.level = level;
+    keys[i].public_key.bytes = std::move(public_keys[i]);
+    keys[i].secret_key.bytes = std::move(secret_keys[i]);
+    keys[i].secret_key.bytes.insert(keys[i].secret_key.bytes.end(), rejection[i].begin(), rejection[i].end());
+    secure_clear(seeds[i].data(), seeds[i].size());
+    secure_clear(rejection[i].data(), rejection[i].size());
   }
   return Result<std::vector<KeyPair>>::success(std::move(keys));
 }
 
+Result<std::vector<KeyPair>> keygen_batch(Level level, Backend backend, std::size_t count, RandomBytes& randomness) {
+  ComputeWorkspace workspace;
+  return keygen_batch(level, backend, count, randomness, workspace);
+}
+
 Result<std::vector<Encapsulation>> encapsulate_batch(const std::vector<PublicKey>& public_keys, Backend backend,
-                                                     RandomBytes& randomness) {
+                                                     RandomBytes& randomness, ComputeWorkspace& workspace) {
   if (public_keys.empty()) {
     return Result<std::vector<Encapsulation>>::success({});
   }
@@ -247,46 +264,100 @@ Result<std::vector<Encapsulation>> encapsulate_batch(const std::vector<PublicKey
     return Result<std::vector<Encapsulation>>::failure(Errc::BackendUnavailable,
                                                        std::string(backend_name(backend)));
   }
-  std::vector<EncapCoins> coins(public_keys.size());
+  std::vector<Message> messages(public_keys.size());
+  std::vector<std::array<std::uint8_t, 32>> seeds(public_keys.size());
   try {
-    for (std::size_t i = 0; i < coins.size(); ++i) {
-      randomness.fill(coins[i].message.bytes);
+    for (std::size_t i = 0; i < public_keys.size(); ++i) {
+      randomness.fill(messages[i].bytes);
+      seeds[i] = messages[i].bytes;
     }
   } catch (const CryptoFailure& failure) {
     return Result<std::vector<Encapsulation>>::failure(Errc::CryptoFailure, failure.what());
   }
-  std::vector<Encapsulation> out;
-  out.reserve(public_keys.size());
-  for (std::size_t i = 0; i < public_keys.size(); ++i) {
-    auto enc = encapsulate_deterministic(public_keys[i], backend, coins[i]);
-    secure_clear(coins[i].message.bytes.data(), coins[i].message.bytes.size());
-    if (!enc.ok()) {
-      return Result<std::vector<Encapsulation>>::failure(enc.status());
+  WorkspaceBinding binding(workspace);
+  std::vector<Ciphertext> ciphertexts;
+  try {
+    const Status status = pke_encrypt_batch(public_keys, messages, backend, seeds, ciphertexts);
+    if (!status.ok()) {
+      return Result<std::vector<Encapsulation>>::failure(status);
     }
-    out.push_back(std::move(enc.value()));
+  } catch (const CryptoFailure& failure) {
+    return Result<std::vector<Encapsulation>>::failure(Errc::CryptoFailure, failure.what());
+  }
+  std::vector<Encapsulation> out(public_keys.size());
+  for (std::size_t i = 0; i < public_keys.size(); ++i) {
+    const auto ct_hash = crypto::sha3_256(ciphertexts[i].bytes);
+    out[i].ciphertext = std::move(ciphertexts[i]);
+    out[i].shared_secret.bytes = kdf(messages[i].bytes, ct_hash, false);
+    secure_clear(messages[i].bytes.data(), messages[i].bytes.size());
+    secure_clear(seeds[i].data(), seeds[i].size());
   }
   return Result<std::vector<Encapsulation>>::success(std::move(out));
 }
 
+Result<std::vector<Encapsulation>> encapsulate_batch(const std::vector<PublicKey>& public_keys, Backend backend,
+                                                     RandomBytes& randomness) {
+  ComputeWorkspace workspace;
+  return encapsulate_batch(public_keys, backend, randomness, workspace);
+}
+
 Result<std::vector<SharedSecret>> decapsulate_batch(const std::vector<SecretKey>& secret_keys,
                                                     const std::vector<PublicKey>& public_keys,
-                                                    const std::vector<Ciphertext>& ciphertexts, Backend backend) {
+                                                    const std::vector<Ciphertext>& ciphertexts, Backend backend,
+                                                    ComputeWorkspace& workspace) {
   if (secret_keys.empty() && public_keys.empty() && ciphertexts.empty()) {
     return Result<std::vector<SharedSecret>>::success({});
   }
   if (secret_keys.size() != public_keys.size() || public_keys.size() != ciphertexts.size()) {
     return Result<std::vector<SharedSecret>>::failure(Errc::InvalidArgument, "batch lengths differ");
   }
-  std::vector<SharedSecret> out;
-  out.reserve(secret_keys.size());
-  for (std::size_t i = 0; i < secret_keys.size(); ++i) {
-    auto secret = decapsulate(secret_keys[i], public_keys[i], ciphertexts[i], backend);
-    if (!secret.ok()) {
-      return Result<std::vector<SharedSecret>>::failure(secret.status());
-    }
-    out.push_back(std::move(secret.value()));
+  if (!backend_available(backend)) {
+    return Result<std::vector<SharedSecret>>::failure(Errc::BackendUnavailable, std::string(backend_name(backend)));
   }
-  return Result<std::vector<SharedSecret>>::success(std::move(out));
+  WorkspaceBinding binding(workspace);
+  std::vector<Message> recovered;
+  try {
+    const Status dec_status = pke_decrypt_batch(secret_keys, ciphertexts, backend, recovered);
+    if (!dec_status.ok()) {
+      return Result<std::vector<SharedSecret>>::failure(dec_status);
+    }
+    std::vector<std::array<std::uint8_t, 32>> seeds(recovered.size());
+    for (std::size_t i = 0; i < recovered.size(); ++i) {
+      seeds[i] = recovered[i].bytes;
+    }
+    std::vector<Ciphertext> recomputed;
+    const Status enc_status = pke_encrypt_batch(public_keys, recovered, backend, seeds, recomputed);
+    if (!enc_status.ok()) {
+      return Result<std::vector<SharedSecret>>::failure(enc_status);
+    }
+    std::vector<SharedSecret> out(secret_keys.size());
+    const Parameters params = parameters_for(public_keys.front().level);
+    for (std::size_t i = 0; i < secret_keys.size(); ++i) {
+      if (secret_keys[i].bytes.size() != params.kem_secret_bytes) {
+        return Result<std::vector<SharedSecret>>::failure(Errc::MalformedInput, "decapsulation batch requires KEM secret keys");
+      }
+      const auto ct_hash = crypto::sha3_256(ciphertexts[i].bytes);
+      std::array<std::uint8_t, 32> rejection{};
+      std::memcpy(rejection.data(), secret_keys[i].bytes.data() + params.pke_secret_bytes, 32);
+      const auto accept = kdf(recovered[i].bytes, ct_hash, false);
+      const auto reject = kdf(rejection, ct_hash, true);
+      const std::uint8_t mask = equal_mask(ciphertexts[i].bytes, recomputed[i].bytes);
+      out[i] = select_secret(accept, reject, mask);
+      secure_clear(rejection.data(), rejection.size());
+      secure_clear(recovered[i].bytes.data(), recovered[i].bytes.size());
+      secure_clear(seeds[i].data(), seeds[i].size());
+    }
+    return Result<std::vector<SharedSecret>>::success(std::move(out));
+  } catch (const CryptoFailure& failure) {
+    return Result<std::vector<SharedSecret>>::failure(Errc::CryptoFailure, failure.what());
+  }
+}
+
+Result<std::vector<SharedSecret>> decapsulate_batch(const std::vector<SecretKey>& secret_keys,
+                                                    const std::vector<PublicKey>& public_keys,
+                                                    const std::vector<Ciphertext>& ciphertexts, Backend backend) {
+  ComputeWorkspace workspace;
+  return decapsulate_batch(secret_keys, public_keys, ciphertexts, backend, workspace);
 }
 
 Result<bool> self_test(Level level, Backend backend) {

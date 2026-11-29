@@ -4,6 +4,7 @@
 #include "smaug/error.hpp"
 #include "smaug/keys.hpp"
 #include "smaug/random.hpp"
+#include "smaug/workspace.hpp"
 
 #include <cstddef>
 #include <vector>
@@ -40,16 +41,26 @@ Result<Ciphertext> encrypt_deterministic(const PublicKey& public_key, const Mess
                                          const std::array<std::uint8_t, kMatrixSeedBytes>& seed);
 Result<Message> decrypt(const SecretKey& secret_key, const Ciphertext& ciphertext, Backend backend);
 
-// Batch operations pre-draw randomness in index order, then evaluate jobs.
-// An empty batch succeeds and does not allocate cryptographic state.
+// Batch operations pre-draw randomness in index order, then evaluate the
+// polynomial arithmetic in chunks. A batch contains one parameter set.
+// Mixed levels are rejected. An empty batch succeeds and launches nothing.
+// The workspace overload reuses device buffers across chunks and repeated calls.
+// A workspace is not thread-safe.
 Result<std::vector<KeyPair>> keygen_batch(Level level, Backend backend, std::size_t count,
                                           RandomBytes& randomness);
+Result<std::vector<KeyPair>> keygen_batch(Level level, Backend backend, std::size_t count,
+                                          RandomBytes& randomness, ComputeWorkspace& workspace);
 Result<std::vector<Encapsulation>> encapsulate_batch(const std::vector<PublicKey>& public_keys,
                                                      Backend backend, RandomBytes& randomness);
+Result<std::vector<Encapsulation>> encapsulate_batch(const std::vector<PublicKey>& public_keys, Backend backend,
+                                                     RandomBytes& randomness, ComputeWorkspace& workspace);
 Result<std::vector<SharedSecret>> decapsulate_batch(const std::vector<SecretKey>& secret_keys,
                                                     const std::vector<PublicKey>& public_keys,
-                                                    const std::vector<Ciphertext>& ciphertexts,
-                                                    Backend backend);
+                                                    const std::vector<Ciphertext>& ciphertexts, Backend backend);
+Result<std::vector<SharedSecret>> decapsulate_batch(const std::vector<SecretKey>& secret_keys,
+                                                    const std::vector<PublicKey>& public_keys,
+                                                    const std::vector<Ciphertext>& ciphertexts, Backend backend,
+                                                    ComputeWorkspace& workspace);
 
 Result<bool> self_test(Level level, Backend backend);
 

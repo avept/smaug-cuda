@@ -1,52 +1,74 @@
 #include "protocol/arith.hpp"
 
 #include "smaug/math/mod.hpp"
-#include "smaug/math/rounding.hpp"
+#include "smaug/workspace.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <sstream>
 #include <string>
 #include <vector>
 
 namespace smaug {
 namespace {
 
-void throw_cuda(cudaError_t error, const char* what) {
-  if (error == cudaSuccess) {
-    return;
+void check_cuda(cudaError_t error, const char* what) {
+  if (error != cudaSuccess) {
+    throw CryptoFailure(std::string(what) + ": " + cudaGetErrorString(error));
   }
-  throw CryptoFailure(std::string(what) + ": " + cudaGetErrorString(error));
 }
 
-class DeviceBuffer {
- public:
-  explicit DeviceBuffer(std::size_t bytes) : bytes_(bytes) {
-    if (bytes_ == 0) {
-      return;
-    }
-    throw_cuda(cudaMalloc(&ptr_, bytes_), "cudaMalloc");
-  }
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-  ~DeviceBuffer() {
-    if (ptr_ != nullptr) {
-      cudaFree(ptr_);
-    }
-  }
-  void* get() const { return ptr_; }
-  void upload(const void* src, std::size_t bytes) {
-    throw_cuda(cudaMemcpy(ptr_, src, bytes, cudaMemcpyHostToDevice), "cudaMemcpy host to device");
-  }
-  void download(void* dst, std::size_t bytes) const {
-    throw_cuda(cudaMemcpy(dst, ptr_, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy device to host");
-  }
-
- private:
-  void* ptr_ = nullptr;
-  std::size_t bytes_ = 0;
+struct ActiveDevice {
+  ComputeWorkspace local;
+  ComputeWorkspace& ws;
+  ActiveDevice() : ws(current_workspace() != nullptr ? *current_workspace() : local) {}
 };
+
+cudaStream_t stream_of(ComputeWorkspace& ws) {
+  return static_cast<cudaStream_t>(ws.cuda_stream_handle());
+}
+
+cudaEvent_t event_of(ComputeWorkspace& ws, int index) {
+  return static_cast<cudaEvent_t>(ws.cuda_event_handle(index));
+}
+
+void upload(ComputeWorkspace& ws, void* dst, const void* src, std::size_t bytes) {
+  if (bytes == 0) {
+    return;
+  }
+  cudaStream_t stream = stream_of(ws);
+  check_cuda(cudaEventRecord(event_of(ws, 0), stream), "cudaEventRecord");
+  check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), "cudaMemcpyAsync H2D");
+  check_cuda(cudaEventRecord(event_of(ws, 1), stream), "cudaEventRecord");
+  check_cuda(cudaEventSynchronize(event_of(ws, 1)), "cudaEventSynchronize");
+  float milliseconds = 0;
+  check_cuda(cudaEventElapsedTime(&milliseconds, event_of(ws, 0), event_of(ws, 1)), "cudaEventElapsedTime");
+  ws.note_h2d_ns(static_cast<double>(milliseconds) * 1.0e6);
+}
+
+void download(ComputeWorkspace& ws, void* dst, const void* src, std::size_t bytes) {
+  if (bytes == 0) {
+    return;
+  }
+  cudaStream_t stream = stream_of(ws);
+  check_cuda(cudaEventRecord(event_of(ws, 2), stream), "cudaEventRecord");
+  check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream), "cudaMemcpyAsync D2H");
+  check_cuda(cudaEventRecord(event_of(ws, 3), stream), "cudaEventRecord");
+  check_cuda(cudaEventSynchronize(event_of(ws, 3)), "cudaEventSynchronize");
+  float milliseconds = 0;
+  check_cuda(cudaEventElapsedTime(&milliseconds, event_of(ws, 2), event_of(ws, 3)), "cudaEventElapsedTime");
+  ws.note_d2h_ns(static_cast<double>(milliseconds) * 1.0e6);
+}
+
+void finish_kernel(ComputeWorkspace& ws) {
+  cudaStream_t stream = stream_of(ws);
+  check_cuda(cudaEventRecord(event_of(ws, 1), stream), "cudaEventRecord");
+  check_cuda(cudaEventSynchronize(event_of(ws, 1)), "cudaEventSynchronize");
+  check_cuda(cudaGetLastError(), "CUDA kernel");
+  float milliseconds = 0;
+  check_cuda(cudaEventElapsedTime(&milliseconds, event_of(ws, 0), event_of(ws, 1)), "cudaEventElapsedTime");
+  ws.note_kernel_ns(static_cast<double>(milliseconds) * 1.0e6);
+}
 
 __device__ std::uint16_t normalize_device(std::int64_t value, int modulus) {
   std::int64_t residue = value % modulus;
@@ -65,11 +87,11 @@ __global__ void sparse_matvec_kernel(const std::uint16_t* matrix, const std::uin
   if (coef >= 256 || row >= rank || job >= jobs) {
     return;
   }
-  const std::uint16_t* job_matrix = matrix + static_cast<std::size_t>(job) * rank * rank * 256;
+  const std::uint16_t* job_matrix = matrix + (static_cast<std::size_t>(job) * rank * rank) * 256;
   std::int64_t acc = 0;
   for (int col = 0; col < rank; ++col) {
-    const int src_row = transpose ? col : row;
-    const int src_col = transpose ? row : col;
+    const int src_row = transpose != 0 ? col : row;
+    const int src_col = transpose != 0 ? row : col;
     const std::uint16_t* poly = job_matrix + (static_cast<std::size_t>(src_row) * rank + src_col) * 256;
     const std::uint8_t* idx = indices + (static_cast<std::size_t>(job) * rank + col) * weight;
     const int neg = neg_start[job * rank + col];
@@ -97,12 +119,12 @@ __global__ void dense_matvec_kernel(const std::uint16_t* matrix, const std::uint
   if (coef >= 256 || row >= rank || job >= jobs) {
     return;
   }
-  const std::uint16_t* job_matrix = matrix + static_cast<std::size_t>(job) * rank * rank * 256;
-  const std::uint16_t* job_secret = dense_secret + static_cast<std::size_t>(job) * rank * 256;
+  const std::uint16_t* job_matrix = matrix + (static_cast<std::size_t>(job) * rank * rank) * 256;
+  const std::uint16_t* job_secret = dense_secret + (static_cast<std::size_t>(job) * rank) * 256;
   std::int64_t acc = 0;
   for (int col = 0; col < rank; ++col) {
-    const int src_row = transpose ? col : row;
-    const int src_col = transpose ? row : col;
+    const int src_row = transpose != 0 ? col : row;
+    const int src_col = transpose != 0 ? row : col;
     const std::uint16_t* lhs = job_matrix + (static_cast<std::size_t>(src_row) * rank + src_col) * 256;
     const std::uint16_t* rhs = job_secret + static_cast<std::size_t>(col) * 256;
     for (int i = 0; i <= coef; ++i) {
@@ -117,16 +139,19 @@ __global__ void dense_matvec_kernel(const std::uint16_t* matrix, const std::uint
 
 __global__ void sparse_inner_kernel(const std::uint16_t* polys, const std::uint8_t* indices,
                                     const std::uint8_t* neg_start, std::uint16_t* out, int rank, int weight,
-                                    int modulus) {
+                                    int modulus, int jobs) {
   const int coef = static_cast<int>(threadIdx.x);
-  if (coef >= 256) {
+  const int job = static_cast<int>(blockIdx.x);
+  if (coef >= 256 || job >= jobs) {
     return;
   }
   std::int64_t acc = 0;
+  const std::uint16_t* job_polys = polys + (static_cast<std::size_t>(job) * rank) * 256;
+  const std::uint8_t* job_idx = indices + (static_cast<std::size_t>(job) * rank) * weight;
   for (int col = 0; col < rank; ++col) {
-    const std::uint16_t* poly = polys + static_cast<std::size_t>(col) * 256;
-    const std::uint8_t* idx = indices + static_cast<std::size_t>(col) * weight;
-    const int neg = neg_start[col];
+    const std::uint16_t* poly = job_polys + static_cast<std::size_t>(col) * 256;
+    const std::uint8_t* idx = job_idx + static_cast<std::size_t>(col) * weight;
+    const int neg = neg_start[job * rank + col];
     for (int term = 0; term < weight; ++term) {
       const int sign = term < neg ? 1 : -1;
       const int shift = idx[term];
@@ -140,19 +165,22 @@ __global__ void sparse_inner_kernel(const std::uint16_t* polys, const std::uint8
       }
     }
   }
-  out[coef] = normalize_device(acc, modulus);
+  out[static_cast<std::size_t>(job) * 256 + coef] = normalize_device(acc, modulus);
 }
 
 __global__ void dense_inner_kernel(const std::uint16_t* polys, const std::uint16_t* dense_secret, std::uint16_t* out,
-                                   int rank, int modulus) {
+                                   int rank, int modulus, int jobs) {
   const int coef = static_cast<int>(threadIdx.x);
-  if (coef >= 256) {
+  const int job = static_cast<int>(blockIdx.x);
+  if (coef >= 256 || job >= jobs) {
     return;
   }
   std::int64_t acc = 0;
+  const std::uint16_t* job_polys = polys + (static_cast<std::size_t>(job) * rank) * 256;
+  const std::uint16_t* job_secret = dense_secret + (static_cast<std::size_t>(job) * rank) * 256;
   for (int col = 0; col < rank; ++col) {
-    const std::uint16_t* lhs = polys + static_cast<std::size_t>(col) * 256;
-    const std::uint16_t* rhs = dense_secret + static_cast<std::size_t>(col) * 256;
+    const std::uint16_t* lhs = job_polys + static_cast<std::size_t>(col) * 256;
+    const std::uint16_t* rhs = job_secret + static_cast<std::size_t>(col) * 256;
     for (int i = 0; i <= coef; ++i) {
       acc += static_cast<std::int64_t>(lhs[i]) * rhs[coef - i];
     }
@@ -160,7 +188,7 @@ __global__ void dense_inner_kernel(const std::uint16_t* polys, const std::uint16
       acc -= static_cast<std::int64_t>(lhs[i]) * rhs[256 + coef - i];
     }
   }
-  out[coef] = normalize_device(acc, modulus);
+  out[static_cast<std::size_t>(job) * 256 + coef] = normalize_device(acc, modulus);
 }
 
 __global__ void round_q_to_p_kernel(const std::uint16_t* in, std::uint16_t* out, int count) {
@@ -171,102 +199,104 @@ __global__ void round_q_to_p_kernel(const std::uint16_t* in, std::uint16_t* out,
   out[index] = static_cast<std::uint16_t>(((static_cast<unsigned>(in[index]) + 2u) >> 2) & 0xFFu);
 }
 
+__global__ void round_p_to_t_kernel(const std::uint16_t* in, std::uint16_t* out, int count) {
+  const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (index >= count) {
+    return;
+  }
+  out[index] = static_cast<std::uint16_t>(((static_cast<unsigned>(in[index]) + 64u) >> 7) & 1u);
+}
+
 struct PackedSecret {
   std::vector<std::uint8_t> indices;
   std::vector<std::uint8_t> neg_start;
   std::vector<std::uint16_t> dense;
   int weight = 0;
+  bool same_weight = true;
 };
 
-PackedSecret pack_secrets(const std::vector<SparsePoly>& secrets) {
+PackedSecret pack_secrets(const std::vector<SparsePoly>& secrets, std::uint16_t modulus, bool want_dense) {
   PackedSecret packed;
-  packed.weight = secrets.empty() ? 0 : static_cast<int>(secrets.front().weight);
+  if (secrets.empty()) {
+    return packed;
+  }
+  packed.weight = static_cast<int>(secrets.front().weight);
+  for (const SparsePoly& secret : secrets) {
+    if (static_cast<int>(secret.weight) != packed.weight) {
+      packed.same_weight = false;
+      return packed;
+    }
+  }
   packed.indices.resize(secrets.size() * static_cast<std::size_t>(packed.weight));
   packed.neg_start.resize(secrets.size());
-  packed.dense.resize(secrets.size() * kDegree);
+  if (want_dense) {
+    packed.dense.resize(secrets.size() * kDegree);
+  }
   for (std::size_t i = 0; i < secrets.size(); ++i) {
     packed.neg_start[i] = secrets[i].neg_start;
     for (int term = 0; term < packed.weight; ++term) {
       packed.indices[i * static_cast<std::size_t>(packed.weight) + static_cast<std::size_t>(term)] =
           secrets[i].indices[static_cast<std::size_t>(term)];
     }
-    const PolyQ dense = sparse_to_dense<kModulusQ>(secrets[i]);
-    for (std::size_t coef = 0; coef < kDegree; ++coef) {
-      packed.dense[i * kDegree + coef] = dense.coeffs[coef];
+    if (want_dense) {
+      if (modulus == kModulusQ) {
+        const PolyQ dense = sparse_to_dense<kModulusQ>(secrets[i]);
+        for (std::size_t coef = 0; coef < kDegree; ++coef) {
+          packed.dense[i * kDegree + coef] = dense.coeffs[coef];
+        }
+      } else {
+        const PolyP dense = sparse_to_dense<kModulusP>(secrets[i]);
+        for (std::size_t coef = 0; coef < kDegree; ++coef) {
+          packed.dense[i * kDegree + coef] = dense.coeffs[coef];
+        }
+      }
     }
   }
   return packed;
 }
 
-std::vector<std::uint16_t> flatten_matrix(const std::vector<PolyQ>& matrices) {
-  std::vector<std::uint16_t> flat(matrices.size() * kDegree);
-  for (std::size_t i = 0; i < matrices.size(); ++i) {
+std::vector<std::uint16_t> flatten(const std::vector<PolyQ>& polys) {
+  std::vector<std::uint16_t> flat(polys.size() * kDegree);
+  for (std::size_t i = 0; i < polys.size(); ++i) {
     for (std::size_t coef = 0; coef < kDegree; ++coef) {
-      flat[i * kDegree + coef] = matrices[i].coeffs[coef];
+      flat[i * kDegree + coef] = polys[i].coeffs[coef];
     }
   }
   return flat;
 }
 
-struct DeviceTimes {
-  double h2d_ns = 0;
-  double kernel_ns = 0;
-  double d2h_ns = 0;
-};
-
-DeviceTimes g_device_times;
-
-float event_ms(cudaEvent_t start, cudaEvent_t stop) {
-  float milliseconds = 0;
-  throw_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "cudaEventElapsedTime");
-  return milliseconds;
+std::vector<std::uint16_t> flatten_p(const std::vector<PolyP>& polys) {
+  std::vector<std::uint16_t> flat(polys.size() * kDegree);
+  for (std::size_t i = 0; i < polys.size(); ++i) {
+    for (std::size_t coef = 0; coef < kDegree; ++coef) {
+      flat[i * kDegree + coef] = polys[i].coeffs[coef];
+    }
+  }
+  return flat;
 }
 
-void launch_matvec(Backend backend, const std::vector<std::uint16_t>& matrix, const PackedSecret& secret, int jobs,
-                   int rank, int transpose, std::uint16_t* device_out) {
-  DeviceBuffer matrix_buf(matrix.size() * sizeof(std::uint16_t));
-  DeviceBuffer index_buf(secret.indices.size());
-  DeviceBuffer neg_buf(secret.neg_start.size());
-  DeviceBuffer dense_buf(secret.dense.size() * sizeof(std::uint16_t));
-  cudaEvent_t start{};
-  cudaEvent_t mid{};
-  cudaEvent_t stop{};
-  throw_cuda(cudaEventCreate(&start), "cudaEventCreate");
-  throw_cuda(cudaEventCreate(&mid), "cudaEventCreate");
-  throw_cuda(cudaEventCreate(&stop), "cudaEventCreate");
-  throw_cuda(cudaEventRecord(start), "cudaEventRecord");
-  matrix_buf.upload(matrix.data(), matrix.size() * sizeof(std::uint16_t));
-  if (!secret.indices.empty()) {
-    index_buf.upload(secret.indices.data(), secret.indices.size());
-    neg_buf.upload(secret.neg_start.data(), secret.neg_start.size());
-    dense_buf.upload(secret.dense.data(), secret.dense.size() * sizeof(std::uint16_t));
+void store_polys(const std::vector<std::uint16_t>& flat, std::vector<PolyQ>& out) {
+  out.resize(flat.size() / kDegree);
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    for (std::size_t coef = 0; coef < kDegree; ++coef) {
+      out[i].coeffs[coef] = flat[i * kDegree + coef];
+    }
   }
-  throw_cuda(cudaEventRecord(mid), "cudaEventRecord");
-  const dim3 grid(rank, jobs);
-  if (backend == Backend::CudaSparse) {
-    sparse_matvec_kernel<<<grid, 256>>>(static_cast<const std::uint16_t*>(matrix_buf.get()),
-                                        static_cast<const std::uint8_t*>(index_buf.get()),
-                                        static_cast<const std::uint8_t*>(neg_buf.get()), device_out, rank,
-                                        secret.weight, transpose, kModulusQ, jobs);
+}
+
+void launch_round(ComputeWorkspace& ws, const std::uint16_t* in, std::uint16_t* out, int count, bool to_message) {
+  check_cuda(cudaEventRecord(event_of(ws, 0), stream_of(ws)), "cudaEventRecord");
+  const int threads = 256;
+  const int blocks = (count + threads - 1) / threads;
+  if (to_message) {
+    round_p_to_t_kernel<<<blocks, threads, 0, stream_of(ws)>>>(in, out, count);
   } else {
-    dense_matvec_kernel<<<grid, 256>>>(static_cast<const std::uint16_t*>(matrix_buf.get()),
-                                       static_cast<const std::uint16_t*>(dense_buf.get()), device_out, rank, transpose,
-                                       kModulusQ, jobs);
+    round_q_to_p_kernel<<<blocks, threads, 0, stream_of(ws)>>>(in, out, count);
   }
-  throw_cuda(cudaGetLastError(), "matvec kernel launch");
-  throw_cuda(cudaEventRecord(stop), "cudaEventRecord");
-  throw_cuda(cudaEventSynchronize(stop), "cudaEventSynchronize");
-  g_device_times.h2d_ns = static_cast<double>(event_ms(start, mid)) * 1.0e6;
-  g_device_times.kernel_ns = static_cast<double>(event_ms(mid, stop)) * 1.0e6;
-  cudaEventDestroy(start);
-  cudaEventDestroy(mid);
-  cudaEventDestroy(stop);
+  finish_kernel(ws);
 }
 
 }  // namespace
-
-Status matvec_q_batch_cuda(Backend backend, const std::vector<PolyQ>& matrices, const std::vector<SparsePoly>& vectors,
-                           std::size_t jobs, std::size_t rank, std::vector<PolyQ>& out, bool transpose);
 
 bool cuda_device_available() {
   int count = 0;
@@ -276,11 +306,6 @@ bool cuda_device_available() {
   return count > 0;
 }
 
-Status matvec_q_cuda(Backend backend, const std::vector<PolyQ>& matrix, const std::vector<SparsePoly>& vector,
-                     std::vector<PolyQ>& out, bool transpose) {
-  return matvec_q_batch_cuda(backend, matrix, vector, 1, vector.size(), out, transpose);
-}
-
 Status matvec_q_batch_cuda(Backend backend, const std::vector<PolyQ>& matrices, const std::vector<SparsePoly>& vectors,
                            std::size_t jobs, std::size_t rank, std::vector<PolyQ>& out, bool transpose) {
   try {
@@ -288,29 +313,101 @@ Status matvec_q_batch_cuda(Backend backend, const std::vector<PolyQ>& matrices, 
       out.clear();
       return Status::success();
     }
-    const auto flat = flatten_matrix(matrices);
-    const PackedSecret secret = pack_secrets(vectors);
-    DeviceBuffer output(jobs * rank * kDegree * sizeof(std::uint16_t));
-    launch_matvec(backend, flat, secret, static_cast<int>(jobs), static_cast<int>(rank), transpose ? 1 : 0,
-                  static_cast<std::uint16_t*>(output.get()));
-    std::vector<std::uint16_t> host(jobs * rank * kDegree);
-    cudaEvent_t copy_start{};
-    cudaEvent_t copy_stop{};
-    throw_cuda(cudaEventCreate(&copy_start), "cudaEventCreate");
-    throw_cuda(cudaEventCreate(&copy_stop), "cudaEventCreate");
-    throw_cuda(cudaEventRecord(copy_start), "cudaEventRecord");
-    output.download(host.data(), host.size() * sizeof(std::uint16_t));
-    throw_cuda(cudaEventRecord(copy_stop), "cudaEventRecord");
-    throw_cuda(cudaEventSynchronize(copy_stop), "cudaEventSynchronize");
-    g_device_times.d2h_ns = static_cast<double>(event_ms(copy_start, copy_stop)) * 1.0e6;
-    cudaEventDestroy(copy_start);
-    cudaEventDestroy(copy_stop);
-    out.resize(jobs * rank);
-    for (std::size_t i = 0; i < out.size(); ++i) {
-      for (std::size_t coef = 0; coef < kDegree; ++coef) {
-        out[i].coeffs[coef] = host[i * kDegree + coef];
-      }
+    if (jobs > 65535) {
+      return Status::failure(Errc::InvalidArgument, "CUDA batch chunk exceeds the grid limit");
     }
+    const bool dense = backend == Backend::CudaDense;
+    const PackedSecret secret = pack_secrets(vectors, kModulusQ, dense);
+    if (!secret.same_weight) {
+      return Status::failure(Errc::InvalidArgument, "sparse batch entries have different weights");
+    }
+    const auto flat = flatten(matrices);
+    ActiveDevice device;
+    ComputeWorkspace& ws = device.ws;
+    void* matrix_ptr = ws.ensure_buffer(0, flat.size() * sizeof(std::uint16_t));
+    upload(ws, matrix_ptr, flat.data(), flat.size() * sizeof(std::uint16_t));
+    void* index_ptr = nullptr;
+    void* neg_ptr = nullptr;
+    void* dense_ptr = nullptr;
+    if (dense) {
+      dense_ptr = ws.ensure_buffer(3, secret.dense.size() * sizeof(std::uint16_t));
+      upload(ws, dense_ptr, secret.dense.data(), secret.dense.size() * sizeof(std::uint16_t));
+    } else {
+      index_ptr = ws.ensure_buffer(1, secret.indices.size());
+      neg_ptr = ws.ensure_buffer(2, secret.neg_start.size());
+      upload(ws, index_ptr, secret.indices.data(), secret.indices.size());
+      upload(ws, neg_ptr, secret.neg_start.data(), secret.neg_start.size());
+    }
+    void* output_ptr = ws.ensure_buffer(4, jobs * rank * kDegree * sizeof(std::uint16_t));
+    const dim3 grid(static_cast<unsigned>(rank), static_cast<unsigned>(jobs));
+    check_cuda(cudaEventRecord(event_of(ws, 0), stream_of(ws)), "cudaEventRecord");
+    if (dense) {
+      dense_matvec_kernel<<<grid, 256, 0, stream_of(ws)>>>(
+          static_cast<const std::uint16_t*>(matrix_ptr), static_cast<const std::uint16_t*>(dense_ptr),
+          static_cast<std::uint16_t*>(output_ptr), static_cast<int>(rank), transpose ? 1 : 0, kModulusQ,
+          static_cast<int>(jobs));
+    } else {
+      sparse_matvec_kernel<<<grid, 256, 0, stream_of(ws)>>>(
+          static_cast<const std::uint16_t*>(matrix_ptr), static_cast<const std::uint8_t*>(index_ptr),
+          static_cast<const std::uint8_t*>(neg_ptr), static_cast<std::uint16_t*>(output_ptr), static_cast<int>(rank),
+          secret.weight, transpose ? 1 : 0, kModulusQ, static_cast<int>(jobs));
+    }
+    finish_kernel(ws);
+    std::vector<std::uint16_t> host(jobs * rank * kDegree);
+    download(ws, host.data(), output_ptr, host.size() * sizeof(std::uint16_t));
+    store_polys(host, out);
+    return Status::success();
+  } catch (const CryptoFailure& failure) {
+    return Status::failure(Errc::CryptoFailure, failure.what());
+  }
+}
+
+Status matvec_q_cuda(Backend backend, const std::vector<PolyQ>& matrix, const std::vector<SparsePoly>& vector,
+                     std::vector<PolyQ>& out, bool transpose) {
+  return matvec_q_batch_cuda(backend, matrix, vector, 1, vector.size(), out, transpose);
+}
+
+Status inner_q_batch_cuda(Backend backend, const std::vector<PolyQ>& polys, const std::vector<SparsePoly>& sparse,
+                          std::size_t jobs, std::size_t rank, std::vector<PolyQ>& out) {
+  try {
+    const bool dense = backend == Backend::CudaDense;
+    const PackedSecret secret = pack_secrets(sparse, kModulusQ, dense);
+    if (!secret.same_weight) {
+      return Status::failure(Errc::InvalidArgument, "sparse batch entries have different weights");
+    }
+    const auto flat = flatten(polys);
+    ActiveDevice device;
+    ComputeWorkspace& ws = device.ws;
+    void* poly_ptr = ws.ensure_buffer(0, flat.size() * sizeof(std::uint16_t));
+    upload(ws, poly_ptr, flat.data(), flat.size() * sizeof(std::uint16_t));
+    void* index_ptr = nullptr;
+    void* neg_ptr = nullptr;
+    void* dense_ptr = nullptr;
+    if (dense) {
+      dense_ptr = ws.ensure_buffer(3, secret.dense.size() * sizeof(std::uint16_t));
+      upload(ws, dense_ptr, secret.dense.data(), secret.dense.size() * sizeof(std::uint16_t));
+    } else {
+      index_ptr = ws.ensure_buffer(1, secret.indices.size());
+      neg_ptr = ws.ensure_buffer(2, secret.neg_start.size());
+      upload(ws, index_ptr, secret.indices.data(), secret.indices.size());
+      upload(ws, neg_ptr, secret.neg_start.data(), secret.neg_start.size());
+    }
+    void* output_ptr = ws.ensure_buffer(4, jobs * kDegree * sizeof(std::uint16_t));
+    check_cuda(cudaEventRecord(event_of(ws, 0), stream_of(ws)), "cudaEventRecord");
+    if (dense) {
+      dense_inner_kernel<<<static_cast<unsigned>(jobs), 256, 0, stream_of(ws)>>>(
+          static_cast<const std::uint16_t*>(poly_ptr), static_cast<const std::uint16_t*>(dense_ptr),
+          static_cast<std::uint16_t*>(output_ptr), static_cast<int>(rank), kModulusQ, static_cast<int>(jobs));
+    } else {
+      sparse_inner_kernel<<<static_cast<unsigned>(jobs), 256, 0, stream_of(ws)>>>(
+          static_cast<const std::uint16_t*>(poly_ptr), static_cast<const std::uint8_t*>(index_ptr),
+          static_cast<const std::uint8_t*>(neg_ptr), static_cast<std::uint16_t*>(output_ptr), static_cast<int>(rank),
+          secret.weight, kModulusQ, static_cast<int>(jobs));
+    }
+    finish_kernel(ws);
+    std::vector<std::uint16_t> host(jobs * kDegree);
+    download(ws, host.data(), output_ptr, host.size() * sizeof(std::uint16_t));
+    store_polys(host, out);
     return Status::success();
   } catch (const CryptoFailure& failure) {
     return Status::failure(Errc::CryptoFailure, failure.what());
@@ -319,38 +416,61 @@ Status matvec_q_batch_cuda(Backend backend, const std::vector<PolyQ>& matrices, 
 
 Status inner_q_cuda(Backend backend, const std::vector<PolyQ>& vector, const std::vector<SparsePoly>& sparse,
                     PolyQ& out) {
+  std::vector<PolyQ> batch;
+  const Status status = inner_q_batch_cuda(backend, vector, sparse, 1, vector.size(), batch);
+  if (!status.ok()) {
+    return status;
+  }
+  out = batch.front();
+  return Status::success();
+}
+
+Status inner_p_batch_cuda(Backend backend, const std::vector<PolyP>& polys, const std::vector<SparsePoly>& sparse,
+                          std::size_t jobs, std::size_t rank, std::vector<PolyP>& out) {
   try {
-    const PackedSecret secret = pack_secrets(sparse);
-    std::vector<std::uint16_t> flat(vector.size() * kDegree);
-    for (std::size_t i = 0; i < vector.size(); ++i) {
+    const bool dense = backend == Backend::CudaDense;
+    const PackedSecret secret = pack_secrets(sparse, kModulusP, dense);
+    if (!secret.same_weight) {
+      return Status::failure(Errc::InvalidArgument, "sparse batch entries have different weights");
+    }
+    const auto flat = flatten_p(polys);
+    ActiveDevice device;
+    ComputeWorkspace& ws = device.ws;
+    void* poly_ptr = ws.ensure_buffer(0, flat.size() * sizeof(std::uint16_t));
+    upload(ws, poly_ptr, flat.data(), flat.size() * sizeof(std::uint16_t));
+    void* index_ptr = nullptr;
+    void* neg_ptr = nullptr;
+    void* dense_ptr = nullptr;
+    if (dense) {
+      dense_ptr = ws.ensure_buffer(3, secret.dense.size() * sizeof(std::uint16_t));
+      upload(ws, dense_ptr, secret.dense.data(), secret.dense.size() * sizeof(std::uint16_t));
+    } else {
+      index_ptr = ws.ensure_buffer(1, secret.indices.size());
+      neg_ptr = ws.ensure_buffer(2, secret.neg_start.size());
+      upload(ws, index_ptr, secret.indices.data(), secret.indices.size());
+      upload(ws, neg_ptr, secret.neg_start.data(), secret.neg_start.size());
+    }
+    void* output_ptr = ws.ensure_buffer(4, jobs * kDegree * sizeof(std::uint16_t));
+    check_cuda(cudaEventRecord(event_of(ws, 0), stream_of(ws)), "cudaEventRecord");
+    if (dense) {
+      dense_inner_kernel<<<static_cast<unsigned>(jobs), 256, 0, stream_of(ws)>>>(
+          static_cast<const std::uint16_t*>(poly_ptr), static_cast<const std::uint16_t*>(dense_ptr),
+          static_cast<std::uint16_t*>(output_ptr), static_cast<int>(rank), kModulusP, static_cast<int>(jobs));
+    } else {
+      sparse_inner_kernel<<<static_cast<unsigned>(jobs), 256, 0, stream_of(ws)>>>(
+          static_cast<const std::uint16_t*>(poly_ptr), static_cast<const std::uint8_t*>(index_ptr),
+          static_cast<const std::uint8_t*>(neg_ptr), static_cast<std::uint16_t*>(output_ptr), static_cast<int>(rank),
+          secret.weight, kModulusP, static_cast<int>(jobs));
+    }
+    finish_kernel(ws);
+    std::vector<std::uint16_t> host(jobs * kDegree);
+    download(ws, host.data(), output_ptr, host.size() * sizeof(std::uint16_t));
+    out.resize(jobs);
+    for (std::size_t job = 0; job < jobs; ++job) {
       for (std::size_t coef = 0; coef < kDegree; ++coef) {
-        flat[i * kDegree + coef] = vector[i].coeffs[coef];
+        out[job].coeffs[coef] = host[job * kDegree + coef];
       }
     }
-    DeviceBuffer polys(flat.size() * sizeof(std::uint16_t));
-    DeviceBuffer indices(secret.indices.size());
-    DeviceBuffer neg(secret.neg_start.size());
-    DeviceBuffer dense(secret.dense.size() * sizeof(std::uint16_t));
-    DeviceBuffer result(kDegree * sizeof(std::uint16_t));
-    polys.upload(flat.data(), flat.size() * sizeof(std::uint16_t));
-    indices.upload(secret.indices.data(), secret.indices.size());
-    neg.upload(secret.neg_start.data(), secret.neg_start.size());
-    dense.upload(secret.dense.data(), secret.dense.size() * sizeof(std::uint16_t));
-    if (backend == Backend::CudaSparse) {
-      sparse_inner_kernel<<<1, 256>>>(static_cast<const std::uint16_t*>(polys.get()),
-                                      static_cast<const std::uint8_t*>(indices.get()),
-                                      static_cast<const std::uint8_t*>(neg.get()),
-                                      static_cast<std::uint16_t*>(result.get()), static_cast<int>(vector.size()),
-                                      secret.weight, kModulusQ);
-    } else {
-      dense_inner_kernel<<<1, 256>>>(static_cast<const std::uint16_t*>(polys.get()),
-                                     static_cast<const std::uint16_t*>(dense.get()),
-                                     static_cast<std::uint16_t*>(result.get()), static_cast<int>(vector.size()),
-                                     kModulusQ);
-    }
-    throw_cuda(cudaGetLastError(), "inner kernel launch");
-    throw_cuda(cudaDeviceSynchronize(), "inner synchronize");
-    result.download(out.coeffs.data(), kDegree * sizeof(std::uint16_t));
     return Status::success();
   } catch (const CryptoFailure& failure) {
     return Status::failure(Errc::CryptoFailure, failure.what());
@@ -359,53 +479,13 @@ Status inner_q_cuda(Backend backend, const std::vector<PolyQ>& vector, const std
 
 Status inner_p_cuda(Backend backend, const std::vector<PolyP>& vector, const std::vector<SparsePoly>& sparse,
                     PolyP& out) {
-  try {
-    std::vector<PolyQ> lifted(vector.size());
-    for (std::size_t i = 0; i < vector.size(); ++i) {
-      lifted[i].coeffs = vector[i].coeffs;
-    }
-    const PackedSecret secret = pack_secrets(sparse);
-    std::vector<std::uint16_t> dense_p(sparse.size() * kDegree);
-    for (std::size_t i = 0; i < sparse.size(); ++i) {
-      const PolyP dense = sparse_to_dense<kModulusP>(sparse[i]);
-      for (std::size_t coef = 0; coef < kDegree; ++coef) {
-        dense_p[i * kDegree + coef] = dense.coeffs[coef];
-      }
-    }
-    std::vector<std::uint16_t> flat(lifted.size() * kDegree);
-    for (std::size_t i = 0; i < lifted.size(); ++i) {
-      for (std::size_t coef = 0; coef < kDegree; ++coef) {
-        flat[i * kDegree + coef] = lifted[i].coeffs[coef];
-      }
-    }
-    DeviceBuffer polys(flat.size() * sizeof(std::uint16_t));
-    DeviceBuffer indices(secret.indices.size());
-    DeviceBuffer neg(secret.neg_start.size());
-    DeviceBuffer dense(dense_p.size() * sizeof(std::uint16_t));
-    DeviceBuffer result(kDegree * sizeof(std::uint16_t));
-    polys.upload(flat.data(), flat.size() * sizeof(std::uint16_t));
-    indices.upload(secret.indices.data(), secret.indices.size());
-    neg.upload(secret.neg_start.data(), secret.neg_start.size());
-    dense.upload(dense_p.data(), dense_p.size() * sizeof(std::uint16_t));
-    if (backend == Backend::CudaSparse) {
-      sparse_inner_kernel<<<1, 256>>>(static_cast<const std::uint16_t*>(polys.get()),
-                                      static_cast<const std::uint8_t*>(indices.get()),
-                                      static_cast<const std::uint8_t*>(neg.get()),
-                                      static_cast<std::uint16_t*>(result.get()), static_cast<int>(vector.size()),
-                                      secret.weight, kModulusP);
-    } else {
-      dense_inner_kernel<<<1, 256>>>(static_cast<const std::uint16_t*>(polys.get()),
-                                     static_cast<const std::uint16_t*>(dense.get()),
-                                     static_cast<std::uint16_t*>(result.get()), static_cast<int>(vector.size()),
-                                     kModulusP);
-    }
-    throw_cuda(cudaGetLastError(), "Rp inner kernel launch");
-    throw_cuda(cudaDeviceSynchronize(), "Rp inner synchronize");
-    result.download(out.coeffs.data(), kDegree * sizeof(std::uint16_t));
-    return Status::success();
-  } catch (const CryptoFailure& failure) {
-    return Status::failure(Errc::CryptoFailure, failure.what());
+  std::vector<PolyP> batch;
+  const Status status = inner_p_batch_cuda(backend, vector, sparse, 1, vector.size(), batch);
+  if (!status.ok()) {
+    return status;
   }
+  out = batch.front();
+  return Status::success();
 }
 
 Status round_polynomials_q_cuda(const std::vector<PolyQ>& input, std::vector<PolyP>& output) {
@@ -414,27 +494,20 @@ Status round_polynomials_q_cuda(const std::vector<PolyQ>& input, std::vector<Pol
       output.clear();
       return Status::success();
     }
-    std::vector<std::uint16_t> flat(input.size() * kDegree);
-    for (std::size_t i = 0; i < input.size(); ++i) {
-      for (std::size_t coef = 0; coef < kDegree; ++coef) {
-        flat[i * kDegree + coef] = input[i].coeffs[coef];
-      }
-    }
-    DeviceBuffer in_buf(flat.size() * sizeof(std::uint16_t));
-    DeviceBuffer out_buf(flat.size() * sizeof(std::uint16_t));
-    in_buf.upload(flat.data(), flat.size() * sizeof(std::uint16_t));
-    const int threads = 256;
-    const int blocks = static_cast<int>((flat.size() + threads - 1) / threads);
-    round_q_to_p_kernel<<<blocks, threads>>>(static_cast<const std::uint16_t*>(in_buf.get()),
-                                             static_cast<std::uint16_t*>(out_buf.get()),
-                                             static_cast<int>(flat.size()));
-    throw_cuda(cudaGetLastError(), "rounding kernel launch");
-    throw_cuda(cudaDeviceSynchronize(), "rounding synchronize");
-    out_buf.download(flat.data(), flat.size() * sizeof(std::uint16_t));
+    const auto flat = flatten(input);
+    ActiveDevice device;
+    ComputeWorkspace& ws = device.ws;
+    void* in_ptr = ws.ensure_buffer(0, flat.size() * sizeof(std::uint16_t));
+    void* out_ptr = ws.ensure_buffer(5, flat.size() * sizeof(std::uint16_t));
+    upload(ws, in_ptr, flat.data(), flat.size() * sizeof(std::uint16_t));
+    launch_round(ws, static_cast<const std::uint16_t*>(in_ptr), static_cast<std::uint16_t*>(out_ptr),
+                 static_cast<int>(flat.size()), false);
+    std::vector<std::uint16_t> host(flat.size());
+    download(ws, host.data(), out_ptr, host.size() * sizeof(std::uint16_t));
     output.resize(input.size());
     for (std::size_t i = 0; i < input.size(); ++i) {
       for (std::size_t coef = 0; coef < kDegree; ++coef) {
-        output[i].coeffs[coef] = flat[i * kDegree + coef];
+        output[i].coeffs[coef] = host[i * kDegree + coef];
       }
     }
     return Status::success();
@@ -443,10 +516,32 @@ Status round_polynomials_q_cuda(const std::vector<PolyQ>& input, std::vector<Pol
   }
 }
 
-void last_device_times_cuda(double& h2d_ns, double& kernel_ns, double& d2h_ns) {
-  h2d_ns = g_device_times.h2d_ns;
-  kernel_ns = g_device_times.kernel_ns;
-  d2h_ns = g_device_times.d2h_ns;
+Status round_polynomials_p_cuda(const std::vector<PolyP>& input, std::vector<PolyT>& output) {
+  try {
+    if (input.empty()) {
+      output.clear();
+      return Status::success();
+    }
+    const auto flat = flatten_p(input);
+    ActiveDevice device;
+    ComputeWorkspace& ws = device.ws;
+    void* in_ptr = ws.ensure_buffer(0, flat.size() * sizeof(std::uint16_t));
+    void* out_ptr = ws.ensure_buffer(5, flat.size() * sizeof(std::uint16_t));
+    upload(ws, in_ptr, flat.data(), flat.size() * sizeof(std::uint16_t));
+    launch_round(ws, static_cast<const std::uint16_t*>(in_ptr), static_cast<std::uint16_t*>(out_ptr),
+                 static_cast<int>(flat.size()), true);
+    std::vector<std::uint16_t> host(flat.size());
+    download(ws, host.data(), out_ptr, host.size() * sizeof(std::uint16_t));
+    output.resize(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+      for (std::size_t coef = 0; coef < kDegree; ++coef) {
+        output[i].coeffs[coef] = host[i * kDegree + coef];
+      }
+    }
+    return Status::success();
+  } catch (const CryptoFailure& failure) {
+    return Status::failure(Errc::CryptoFailure, failure.what());
+  }
 }
 
 }  // namespace smaug

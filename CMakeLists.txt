@@ -51,6 +51,7 @@ add_library(smaug STATIC
   src/crypto/drbg.cpp
   src/protocol/sampling.cpp
   src/backend/arith.cpp
+  src/backend/workspace.cpp
   src/protocol/pke.cpp
   src/kem.cpp
 )
@@ -110,6 +111,7 @@ if(SMAUG_BUILD_TESTS)
     tests/unit/packing_test.cpp
     tests/integration/kem_test.cpp
     tests/kat/kat_test.cpp
+    tests/kat/parser_test.cpp
     tests/negative/negative_test.cpp
     tests/batch/batch_test.cpp
     tests/differential/backend_test.cpp

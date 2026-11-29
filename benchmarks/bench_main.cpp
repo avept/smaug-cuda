@@ -272,6 +272,13 @@ Measured measure(const Job& job) {
     record_sample(out.cold, cold, ok, stop - start);
   }
   smaug::ComputeWorkspace warm;
+  warm.reset_timing();
+  const bool warmed = job.run(warm);
+  warm.reset_timing();
+  if (!warmed) {
+    ++out.warm.failed;
+    return out;
+  }
   const auto deadline = std::chrono::steady_clock::now() + job.budget;
   while (out.warm.wall_ns.size() < static_cast<std::size_t>(job.samples) ||
          (out.warm.wall_ns.size() < static_cast<std::size_t>(job.max_samples) &&

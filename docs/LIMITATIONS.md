@@ -8,4 +8,7 @@ This tree reproduces SMAUG v0.9 as submitted. It is a historical research artifa
 - GPU buffers that held secrets are released with `cudaFree`. That does not guarantee the device memory was wiped.
 - Host secrets are cleared with a volatile byte loop before release. Copies and compiler-visible registers are outside that wipe.
 - Official KAT success is a byte-level compatibility result. It is not a security proof, a decryption-failure measurement, or evidence that the parameter labels still match a modern attack cost.
+- Nsight Systems (`nsys`) and Nsight Compute (`ncu`) are not installed here, so no system or kernel profile was collected. `scripts/profile_gpu.sh` runs them when they are on `PATH` and otherwise writes a missing-tool note. Compute Sanitizer is available with the local CUDA 12.8 toolkit.
+- A KEM batch must use one parameter set. Mixed levels are rejected. Device launches are chunked at 4096 jobs, 128 MiB of matrix payload, or the test override, whichever is smaller, and also at the CUDA grid limit of 65535.
+- A `ComputeWorkspace` is not thread-safe. Kernel time and transfer time are separate sums of sequential intervals, not a single wall-clock duration.
 - The discrete Gaussian is the submission's 10-bit constant-time circuit for D1 (`sigma = 1.0625`), not a fresh sampler from a continuous normal distribution.

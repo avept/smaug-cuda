@@ -80,11 +80,14 @@ Secret keys and shared secrets are written only to the requested files.
 Official responses live in `tests/kat/vectors`. The suite checks their SHA-256 checksums and runs all 100 cases for every backend that the build can execute. CUDA cases are skipped, and reported as skipped, when the toolkit or a device is absent.
 
 ```bash
-./build/cpu-release/smaug_bench --research --output results/raw/cpu
-python3 scripts/plot_results.py results/raw/cpu/results.json results/figures
-bash scripts/profile_cpu.sh
-bash scripts/profile_gpu.sh
+./build/cuda-release/smaug_bench --research --output results/raw/cuda
+./build/cuda-release/smaug_bench --research --group all --output results/raw/full
+./build/cuda-release/smaug_bench --research --group batch --level 1 --backend cuda-sparse --batch 32 --output results/raw/one
+python3 scripts/plot_results.py results/raw/cuda/results.json results/figures
+PATH="$HOME/.local/cuda-12.8/bin:$PATH" bash scripts/profile_gpu.sh
 ```
+
+`--group summary` is the default and keeps the run small. `--group all` runs every operation, level, backend, and batch size. `--group` accepts `arith`, `sampling`, `primitive`, `kem`, and `batch`. A directory that already contains `results.json` is not overwritten; the run is stored in a new subdirectory. Raw samples are `samples.jsonl`. Summaries are `results.json` and `results.csv`. Percentile p95 is omitted below 20 samples and p99 below 100 samples.
 
 Raw measurements stay under `results/raw/<run>/`. The plotting script does not draw conclusions.
 

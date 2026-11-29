@@ -11,9 +11,9 @@ SMAUG v0.9 CPU and CUDA backends, locked to the official KpqC Round 1 responses.
 | M6–M9 OpenSSL, KAT DRBG, sampling, rounding, packing | Done |
 | M10–M12 CPU PKE/KEM and 300 `cpu-dense` KATs | Done |
 | M13 `cpu-sparse` differential tests and 300 KATs | Done |
-| M14–M17 CUDA dense/sparse, hybrid KEM, CUDA KATs | Done on this machine (RTX 4070 Ti, CUDA 12.8). Compute Sanitizer memcheck reported 0 errors on the SMAUG128 CUDA dense KAT run |
-| M18–M20 Batch API, cross-backend triples, CLI | Done for every backend the build enables |
-| M21–M24 Benchmarks, profiling scripts, sanitizer preset, docs | Harness and workflows are in the tree |
+| M14–M17 CUDA dense/sparse, hybrid KEM, CUDA KATs | Done. Release suite: 38 tests passed, including 1,200 KAT combinations and 192 cross-backend workflows |
+| M18–M20 Batch API, cross-backend triples, CLI | KEM batches use chunked device kernels and a reusable workspace. Scalar APIs remain |
+| M21–M24 Benchmarks, profiling, sanitizers, docs | Benchmark filters and operation-scoped timings are in place. ASan/UBSan: 31 passed, 7 CUDA skips. Compute Sanitizer memcheck, racecheck, initcheck, and synccheck: 0 errors on the batch and CUDA-vs-CPU arithmetic tests. Nsight Systems and Nsight Compute are not installed |
 
 ## Architecture
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="${HOME}/.local/cuda-12.8/bin:${PATH}"
 BIN="${1:-$ROOT/build/cuda-profiling/smaug_bench}"
 if [[ ! -x "$BIN" ]]; then
   echo "benchmark binary not found: $BIN" >&2

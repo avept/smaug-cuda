@@ -1,6 +1,7 @@
 #include "build_info.hpp"
 
 #include "protocol/arith.hpp"
+#include "protocol/pke.hpp"
 #include "protocol/sampling.hpp"
 
 #include "smaug/crypto/hash.hpp"
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -109,6 +111,11 @@ struct SampleSet {
   std::size_t failed = 0;
 };
 
+struct Measured {
+  SampleSet cold;
+  SampleSet warm;
+};
+
 double mean_of(const std::vector<double>& values) {
   if (values.empty()) {
     return 0;
@@ -137,7 +144,10 @@ struct Job {
   bool randomness_included = false;
   std::string randomness_policy = "fixed-input";
   int samples = 5;
+  int max_samples = 30;
   std::chrono::milliseconds budget{1000};
+  bool setup_ok = true;
+  std::string setup_error;
   std::function<bool(smaug::ComputeWorkspace&)> run;
 };
 
@@ -187,7 +197,7 @@ bool selected(const Job& job, const std::string& group, const std::string& opera
 
 void write_summary(std::ostream& json, std::ostream& csv, bool& first, const std::string& run_id,
                    const std::string& stamp, const Job& job, const std::string& scope, const SampleSet& samples,
-                   const std::string& meta) {
+                   const std::string& meta, int repetition, int repetition_count) {
   const auto values = scope == "kernel_only" ? samples.kernel_ns : scope == "h2d_transfer" ? samples.h2d_ns
                                                                     : scope == "d2h_transfer" ? samples.d2h_ns
                                                                                               : samples.wall_ns;
@@ -202,7 +212,10 @@ void write_summary(std::ostream& json, std::ostream& csv, bool& first, const std
   }
   const double stddev = values.empty() ? 0 : std::sqrt(square / static_cast<double>(values.size()));
   const bool ok = samples.failed == 0 && !values.empty();
-  const double throughput = ok && mean > 0 ? static_cast<double>(job.batch) * 1.0e9 / mean : 0;
+  const bool end_to_end = scope.rfind("end_to_end", 0) == 0;
+  const std::size_t executions = end_to_end ? values.size() : 0;
+  const std::size_t completed = end_to_end ? values.size() * job.batch : 0;
+  const double throughput = ok && end_to_end && mean > 0 ? static_cast<double>(job.batch) * 1.0e9 / mean : 0;
   std::string median_text;
   std::string p95_text;
   std::string p99_text;
@@ -216,7 +229,12 @@ void write_summary(std::ostream& json, std::ostream& csv, bool& first, const std
        << smaug::backend_name(job.backend) << "\",\"batch_size\":" << job.batch << ",\"timing_scope\":\"" << scope
        << "\",\"randomness_included\":" << (job.randomness_included ? "true" : "false")
        << ",\"randomness_policy\":\"" << job.randomness_policy << "\",\"sample_count\":" << values.size()
-       << ",\"successful_operations\":" << values.size() << ",\"failed_operations\":" << samples.failed
+       << ",\"sample_index_count\":" << values.size() << ",\"repetition_index\":" << repetition
+       << ",\"repetitions\":" << repetition_count
+       << ",\"successful_batch_executions\":" << executions
+       << ",\"completed_operations\":" << completed
+       << ",\"failed_workloads\":" << samples.failed
+       << ",\"setup_error\":\"" << json_escape(job.setup_error) << "\""
        << ",\"mean_latency_ns\":" << static_cast<std::uint64_t>(mean)
        << ",\"median_latency_ns\":" << json_number_or_null(median, median_text)
        << ",\"min_latency_ns\":" << static_cast<std::uint64_t>(minimum)
@@ -231,35 +249,40 @@ void write_summary(std::ostream& json, std::ostream& csv, bool& first, const std
       << '\n';
 }
 
-SampleSet measure(const Job& job, smaug::ComputeWorkspace& warm) {
-  SampleSet out;
+void record_sample(SampleSet& out, smaug::ComputeWorkspace& workspace, bool ok, std::chrono::nanoseconds elapsed) {
+  if (!ok) {
+    ++out.failed;
+    return;
+  }
+  out.wall_ns.push_back(static_cast<double>(elapsed.count()));
+  const auto timing = workspace.timing();
+  out.kernel_ns.push_back(timing.kernel_ns);
+  out.h2d_ns.push_back(timing.h2d_ns);
+  out.d2h_ns.push_back(timing.d2h_ns);
+}
+
+Measured measure(const Job& job) {
+  Measured out;
   {
     smaug::ComputeWorkspace cold;
-    if (!job.run(cold)) {
-      ++out.failed;
-    }
+    cold.reset_timing();
+    const auto start = std::chrono::steady_clock::now();
+    const bool ok = job.run(cold);
+    const auto stop = std::chrono::steady_clock::now();
+    record_sample(out.cold, cold, ok, stop - start);
   }
+  smaug::ComputeWorkspace warm;
   const auto deadline = std::chrono::steady_clock::now() + job.budget;
-  while (out.wall_ns.size() < static_cast<std::size_t>(job.samples) ||
-         (out.wall_ns.size() < 30 && std::chrono::steady_clock::now() < deadline)) {
+  while (out.warm.wall_ns.size() < static_cast<std::size_t>(job.samples) ||
+         (out.warm.wall_ns.size() < static_cast<std::size_t>(job.max_samples) &&
+          std::chrono::steady_clock::now() < deadline)) {
     warm.reset_timing();
     const auto start = std::chrono::steady_clock::now();
     const bool ok = job.run(warm);
     const auto stop = std::chrono::steady_clock::now();
-    if (!ok) {
-      ++out.failed;
-      if (out.failed > 3) {
-        break;
-      }
-      continue;
-    }
-    out.wall_ns.push_back(
-        static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count()));
-    const auto timing = warm.timing();
-    if (timing.kernel_ns > 0 || timing.h2d_ns > 0 || timing.d2h_ns > 0) {
-      out.kernel_ns.push_back(timing.kernel_ns);
-      out.h2d_ns.push_back(timing.h2d_ns);
-      out.d2h_ns.push_back(timing.d2h_ns);
+    record_sample(out.warm, warm, ok, stop - start);
+    if (!ok && out.warm.failed > 3) {
+      break;
     }
   }
   return out;
@@ -275,6 +298,12 @@ int main(int argc, char** argv) {
   std::string backend = "all";
   std::string batch = "all";
   int level = 0;
+  int samples = 5;
+  int repetitions = 1;
+  int budget_ms = 1000;
+  int max_samples = 30;
+  bool budget_set = false;
+  bool list_only = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     auto need = [&](std::string& dest) {
@@ -286,6 +315,8 @@ int main(int argc, char** argv) {
     };
     if (arg == "--research") {
       research = true;
+    } else if (arg == "--list") {
+      list_only = true;
     } else if (arg == "--output") {
       std::string path;
       if (!need(path)) {
@@ -313,6 +344,27 @@ int main(int argc, char** argv) {
       if (!need(batch)) {
         return 2;
       }
+    } else if (arg == "--samples") {
+      if (i + 1 >= argc) {
+        return 2;
+      }
+      samples = std::stoi(argv[++i]);
+    } else if (arg == "--repetitions") {
+      if (i + 1 >= argc) {
+        return 2;
+      }
+      repetitions = std::stoi(argv[++i]);
+    } else if (arg == "--budget-ms") {
+      if (i + 1 >= argc) {
+        return 2;
+      }
+      budget_ms = std::stoi(argv[++i]);
+      budget_set = true;
+    } else if (arg == "--max-samples") {
+      if (i + 1 >= argc) {
+        return 2;
+      }
+      max_samples = std::stoi(argv[++i]);
     }
   }
   if (!research) {
@@ -363,35 +415,94 @@ int main(int argc, char** argv) {
   smaug::sparse_from_signed(signs, static_cast<std::size_t>(weight), sparse);
   const smaug::Backend arith_backends[] = {smaug::Backend::CpuDense, smaug::Backend::CpuSparse,
                                           smaug::Backend::CudaDense, smaug::Backend::CudaSparse};
+  const auto backend_wanted = [&](smaug::Backend which) {
+    return backend == "all" || std::string(smaug::backend_name(which)) == backend;
+  };
+  const auto operation_wanted = [&](const std::string& name) { return operation == "all" || operation == name; };
+  double context_ns = 0;
+  bool context_attempted = false;
+  bool context_ok = false;
+  std::string context_error;
+  if (smaug::backend_available(smaug::Backend::CudaDense) || smaug::backend_available(smaug::Backend::CudaSparse)) {
+    context_attempted = true;
+    try {
+      const auto start = std::chrono::steady_clock::now();
+      smaug::ComputeWorkspace context;
+      context_ok = context.cuda_stream_handle() != nullptr;
+      context_ns = static_cast<double>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+      if (!context_ok) {
+        context_error = "CUDA stream was not created";
+      }
+    } catch (const std::exception& ex) {
+      context_ok = false;
+      context_error = ex.what();
+    }
+  }
   std::vector<smaug::PolyQ> matrix(4, left);
   matrix[1] = right;
   std::vector<smaug::SparsePoly> secret_vec(2, sparse);
+  const smaug::PolyQ ternary_reference = smaug::poly_mul_sparse(left, sparse);
+  const smaug::PolyQ dense_reference = smaug::poly_mul_schoolbook(left, right);
   for (smaug::Backend which : arith_backends) {
-    const bool dense = which == smaug::Backend::CpuDense || which == smaug::Backend::CudaDense;
+    if (!backend_wanted(which)) {
+      continue;
+    }
     Job mul;
     mul.group = "arith";
-    mul.operation = dense ? "poly_mul_dense" : "poly_mul_sparse";
+    mul.operation = "poly_mul_ternary";
     mul.backend = which;
     mul.randomness_policy = "fixed-polynomial";
+    mul.randomness_included = false;
     mul.run = [=](smaug::ComputeWorkspace& ws) {
       smaug::WorkspaceBinding bind(ws);
-      if (which == smaug::Backend::CpuDense || which == smaug::Backend::CpuSparse) {
-        const smaug::PolyQ product = dense ? smaug::poly_mul_schoolbook(left, right) : smaug::poly_mul_sparse(left, sparse);
-        consume_bytes(reinterpret_cast<const std::uint8_t*>(product.coeffs.data()), product.coeffs.size() * 2);
-        return product.coeffs[3] == product.coeffs[3];
-      }
-      std::vector<smaug::PolyQ> out;
-      const auto status = smaug::matvec_q_batch(which, matrix, secret_vec, 1, 2, out, false);
-      if (!status.ok() || out.empty()) {
+      smaug::PolyQ product;
+      const auto status = smaug::multiply_dense_by_ternary(which, left, sparse, product);
+      if (!status.ok()) {
         return false;
       }
-      consume_bytes(reinterpret_cast<const std::uint8_t*>(out[0].coeffs.data()), out[0].coeffs.size() * 2);
+      consume_bytes(reinterpret_cast<const std::uint8_t*>(product.coeffs.data()), product.coeffs.size() * sizeof(std::uint16_t));
       return true;
     };
-    add(mul);
+    if (operation_wanted("poly_mul_ternary")) {
+      smaug::PolyQ checked;
+      const auto checked_status = smaug::multiply_dense_by_ternary(which, left, sparse, checked);
+      if (!smaug::backend_available(which)) {
+        mul.setup_ok = false;
+        mul.setup_error = "backend unavailable";
+      } else if (!checked_status.ok() || checked.coeffs != ternary_reference.coeffs) {
+        mul.setup_ok = false;
+        mul.setup_error = checked_status.ok() ? "ternary product mismatch" : checked_status.detail;
+      }
+      add(mul);
+    }
+    if ((which == smaug::Backend::CpuDense || which == smaug::Backend::CudaDense) && operation_wanted("poly_mul_dense")) {
+      Job dense_mul = mul;
+      dense_mul.operation = "poly_mul_dense";
+      smaug::PolyQ dense_checked;
+      const auto dense_status = smaug::multiply_dense_by_dense(which, left, right, dense_checked);
+      dense_mul.setup_ok = dense_status.ok() && dense_checked.coeffs == dense_reference.coeffs;
+      dense_mul.setup_error = dense_mul.setup_ok ? "" : (dense_status.ok() ? "dense product mismatch" : dense_status.detail);
+      dense_mul.run = [=](smaug::ComputeWorkspace& ws) {
+        smaug::WorkspaceBinding bind(ws);
+        smaug::PolyQ product;
+        const auto status = smaug::multiply_dense_by_dense(which, left, right, product);
+        if (!status.ok()) {
+          return false;
+        }
+        consume_bytes(reinterpret_cast<const std::uint8_t*>(product.coeffs.data()),
+                       product.coeffs.size() * sizeof(std::uint16_t));
+        return true;
+      };
+      add(dense_mul);
+    }
     for (bool transpose : {false, true}) {
       Job matvec = mul;
       matvec.operation = transpose ? "matrix_vector_transpose" : "matrix_vector";
+      if (smaug::backend_available(which)) {
+        matvec.setup_ok = true;
+        matvec.setup_error.clear();
+      }
       matvec.run = [=](smaug::ComputeWorkspace& ws) {
         smaug::WorkspaceBinding bind(ws);
         std::vector<smaug::PolyQ> out;
@@ -407,6 +518,10 @@ int main(int argc, char** argv) {
     }
     Job inner = mul;
     inner.operation = "inner_product";
+    if (smaug::backend_available(which)) {
+      inner.setup_ok = true;
+      inner.setup_error.clear();
+    }
     inner.run = [=](smaug::ComputeWorkspace& ws) {
       smaug::WorkspaceBinding bind(ws);
       std::vector<smaug::PolyQ> polys{left, right};
@@ -496,10 +611,18 @@ int main(int argc, char** argv) {
   };
   add(pack);
 
+  const bool protocol_group = group == "all" || group == "summary" || group == "pke" || group == "kem" || group == "batch";
   const smaug::Level levels[] = {smaug::Level::Smaug128, smaug::Level::Smaug192, smaug::Level::Smaug256};
   const std::size_t batches[] = {1, 8, 32, 128, 512, 1024, 4096, 16384};
+  if (protocol_group) {
   for (smaug::Backend which : arith_backends) {
+    if (!backend_wanted(which)) {
+      continue;
+    }
     for (smaug::Level lvl : levels) {
+      if ((group == "summary" || level != 0) && smaug::parameters_for(lvl).security_level != (level == 0 ? 1 : level)) {
+        continue;
+      }
       Job keygen;
       keygen.group = "kem";
       keygen.operation = "kem_keygen";
@@ -519,10 +642,124 @@ int main(int argc, char** argv) {
         return true;
       };
       add(keygen);
-      if (smaug::backend_available(which)) {
+      {
+        std::array<std::uint8_t, 32> seed{};
+        seed[0] = static_cast<std::uint8_t>(smaug::parameters_for(lvl).security_level);
+        seed[1] = static_cast<std::uint8_t>(which);
+        std::vector<std::uint8_t> pk_bytes;
+        std::vector<std::uint8_t> sk_bytes;
+        const auto setup = smaug::pke_keygen(lvl, which, seed, pk_bytes, sk_bytes);
+        Job pke_key;
+        pke_key.group = "pke";
+        pke_key.operation = "pke_keygen";
+        pke_key.backend = which;
+        pke_key.level = lvl;
+        pke_key.randomness_included = false;
+        pke_key.randomness_policy = "fixed-seed";
+        pke_key.setup_ok = setup.ok();
+        pke_key.setup_error = setup.detail;
+        pke_key.run = [=](smaug::ComputeWorkspace& ws) {
+          smaug::WorkspaceBinding bind(ws);
+          std::vector<std::uint8_t> pk;
+          std::vector<std::uint8_t> sk;
+          const auto status = smaug::pke_keygen(lvl, which, seed, pk, sk);
+          if (!status.ok()) {
+            return false;
+          }
+          consume_bytes(pk.data(), pk.size());
+          consume_bytes(sk.data(), sk.size());
+          return true;
+        };
+        add(pke_key);
+        if (setup.ok()) {
+          smaug::PublicKey pk;
+          pk.level = lvl;
+          pk.bytes = pk_bytes;
+          smaug::SecretKey sk;
+          sk.level = lvl;
+          sk.bytes = sk_bytes;
+          smaug::Message message;
+          message.bytes.fill(0x3C);
+          smaug::Ciphertext ciphertext;
+          const auto enc_setup = smaug::pke_encrypt(pk, message, which, seed, ciphertext);
+          smaug::Message recovered;
+          const auto dec_setup = enc_setup.ok() ? smaug::pke_decrypt(sk, ciphertext, which, recovered) : enc_setup;
+          const bool matches = dec_setup.ok() && recovered.bytes == message.bytes;
+          Job enc;
+          enc.group = "pke";
+          enc.operation = "pke_encrypt";
+          enc.backend = which;
+          enc.level = lvl;
+          enc.randomness_included = false;
+          enc.randomness_policy = "fixed-seed";
+          enc.setup_ok = matches;
+          enc.setup_error = matches ? "" : "PKE round trip failed before timing";
+          enc.run = [=](smaug::ComputeWorkspace& ws) {
+            smaug::WorkspaceBinding bind(ws);
+            smaug::Ciphertext ct;
+            const auto status = smaug::pke_encrypt(pk, message, which, seed, ct);
+            if (!status.ok()) {
+              return false;
+            }
+            consume_bytes(ct.bytes.data(), ct.bytes.size());
+            return true;
+          };
+          add(enc);
+          Job dec = enc;
+          dec.operation = "pke_decrypt";
+          dec.run = [=](smaug::ComputeWorkspace& ws) {
+            smaug::WorkspaceBinding bind(ws);
+            smaug::Message out;
+            const auto status = smaug::pke_decrypt(sk, ciphertext, which, out);
+            if (!status.ok()) {
+              return false;
+            }
+            consume_bytes(out.bytes.data(), out.bytes.size());
+            return out.bytes == message.bytes;
+          };
+          add(dec);
+        } else {
+          Job enc = pke_key;
+          enc.operation = "pke_encrypt";
+          enc.setup_ok = false;
+          enc.setup_error = setup.detail.empty() ? "PKE key generation setup failed" : setup.detail;
+          add(enc);
+          enc.operation = "pke_decrypt";
+          add(enc);
+        }
+      }
+      auto fail_protocol = [&](const std::string& error) {
+        Job missing = keygen;
+        missing.operation = "kem_encap";
+        missing.setup_ok = false;
+        missing.setup_error = error;
+        add(missing);
+        missing.operation = "kem_decap";
+        missing.randomness_included = false;
+        missing.randomness_policy = "none";
+        add(missing);
+        for (std::size_t size : batches) {
+          Job batch = missing;
+          batch.group = "batch";
+          batch.batch = size;
+          batch.operation = "kem_encap_batch";
+          batch.randomness_included = true;
+          batch.randomness_policy = "splitmix64";
+          add(batch);
+          batch.operation = "kem_decap_batch";
+          batch.randomness_included = false;
+          batch.randomness_policy = "none";
+          add(batch);
+        }
+      };
+      if (!smaug::backend_available(which)) {
+        fail_protocol("backend unavailable");
+      } else {
         SplitMix setup(0x1234ULL + static_cast<unsigned>(lvl));
         auto keys = smaug::keygen(lvl, which, setup);
-        if (keys.ok()) {
+        if (!keys.ok()) {
+          fail_protocol(keys.status().detail.empty() ? "key generation setup failed" : keys.status().detail);
+        } else {
           const smaug::PublicKey pk = keys.value().public_key;
           const smaug::SecretKey sk = keys.value().secret_key;
           Job encap = keygen;
@@ -541,10 +778,44 @@ int main(int argc, char** argv) {
           add(encap);
           SplitMix enc(0xE5ULL);
           auto ciphertext = smaug::encapsulate(pk, which, enc);
-          if (ciphertext.ok()) {
+          if (!ciphertext.ok()) {
+            Job missing = keygen;
+            missing.operation = "kem_decap";
+            missing.setup_ok = false;
+            missing.setup_error = ciphertext.status().detail.empty() ? "encapsulation setup failed" : ciphertext.status().detail;
+            missing.randomness_included = false;
+            missing.randomness_policy = "none";
+            add(missing);
+            for (std::size_t size : batches) {
+              Job batch = missing;
+              batch.group = "batch";
+              batch.batch = size;
+              batch.operation = "kem_encap_batch";
+              batch.randomness_included = true;
+              batch.randomness_policy = "splitmix64";
+              add(batch);
+              batch.operation = "kem_decap_batch";
+              batch.randomness_included = false;
+              batch.randomness_policy = "none";
+              add(batch);
+            }
+          } else {
             const smaug::Ciphertext ct = ciphertext.value().ciphertext;
+            const smaug::SharedSecret expected = ciphertext.value().shared_secret;
+            auto opened = smaug::decapsulate(sk, pk, ct, which);
+            const bool secret_ok = opened.ok() && opened.value().bytes == expected.bytes;
+            smaug::ComputeWorkspace batch_check;
+            auto opened_batch = smaug::decapsulate_batch(std::vector<smaug::SecretKey>{sk},
+                                                        std::vector<smaug::PublicKey>{pk},
+                                                        std::vector<smaug::Ciphertext>{ct}, which, batch_check);
+            const bool batch_secret_ok = opened_batch.ok() && opened_batch.value().size() == 1 &&
+                                         opened_batch.value().front().bytes == expected.bytes;
             Job decap = keygen;
             decap.operation = "kem_decap";
+            decap.randomness_included = false;
+            decap.randomness_policy = "none";
+            decap.setup_ok = secret_ok;
+            decap.setup_error = secret_ok ? "" : "shared secret mismatch before timing";
             decap.run = [=](smaug::ComputeWorkspace& ws) {
               smaug::WorkspaceBinding bind(ws);
               auto made = smaug::decapsulate(sk, pk, ct, which);
@@ -555,14 +826,13 @@ int main(int argc, char** argv) {
               return true;
             };
             add(decap);
-            for (std::size_t size : {std::size_t{1}, std::size_t{8}, std::size_t{32}}) {
+            for (std::size_t size : batches) {
               Job batch_enc = encap;
               batch_enc.group = "batch";
               batch_enc.operation = "kem_encap_batch";
               batch_enc.batch = size;
-              batch_enc.samples = 3;
               batch_enc.run = [=](smaug::ComputeWorkspace& ws) {
-                SplitMix rng(0xE5ULL + size);
+                SplitMix rng(0xE5ULL + size + static_cast<unsigned>(lvl));
                 std::vector<smaug::PublicKey> keys_in(size, pk);
                 auto made = smaug::encapsulate_batch(keys_in, which, rng, ws);
                 if (!made.ok() || made.value().size() != size) {
@@ -571,10 +841,33 @@ int main(int argc, char** argv) {
                 if (size > 0) {
                   consume_bytes(made.value().front().ciphertext.bytes.data(),
                                  made.value().front().ciphertext.bytes.size());
+                  consume_bytes(made.value().back().shared_secret.bytes.data(),
+                                 made.value().back().shared_secret.bytes.size());
                 }
                 return true;
               };
               add(std::move(batch_enc));
+              Job batch_dec = decap;
+              batch_dec.group = "batch";
+              batch_dec.operation = "kem_decap_batch";
+              batch_dec.batch = size;
+              batch_dec.randomness_included = false;
+              batch_dec.randomness_policy = "none";
+              batch_dec.setup_ok = batch_secret_ok;
+              batch_dec.setup_error = batch_secret_ok ? "" : "batch shared secret mismatch before timing";
+              batch_dec.run = [=](smaug::ComputeWorkspace& ws) {
+                std::vector<smaug::PublicKey> keys_in(size, pk);
+                std::vector<smaug::SecretKey> secrets_in(size, sk);
+                std::vector<smaug::Ciphertext> cts(size, ct);
+                auto made = smaug::decapsulate_batch(secrets_in, keys_in, cts, which, ws);
+                if (!made.ok() || made.value().size() != size) {
+                  return false;
+                }
+                consume_bytes(made.value().front().bytes.data(), made.value().front().bytes.size());
+                consume_bytes(made.value().back().bytes.data(), made.value().back().bytes.size());
+                return true;
+              };
+              add(std::move(batch_dec));
             }
           }
         }
@@ -584,8 +877,6 @@ int main(int argc, char** argv) {
         batched.group = "batch";
         batched.operation = "kem_keygen_batch";
         batched.batch = size;
-        batched.samples = size >= 512 ? 2 : 5;
-        batched.budget = size >= 512 ? std::chrono::milliseconds(0) : std::chrono::milliseconds(1000);
         batched.run = [=](smaug::ComputeWorkspace& ws) {
           SplitMix rng(0xBEEFULL + size);
           auto made = smaug::keygen_batch(lvl, which, size, rng, ws);
@@ -602,6 +893,22 @@ int main(int argc, char** argv) {
       }
     }
   }
+  }
+
+  if (list_only) {
+    std::size_t listed = 0;
+    for (const Job& job : jobs) {
+      if (!selected(job, group, operation, backend, level, batch)) {
+        continue;
+      }
+      std::cout << job.operation << " " << smaug::parameters_for(job.level).security_level << " "
+                << smaug::backend_name(job.backend) << " " << job.batch << " "
+                << (job.setup_ok && smaug::backend_available(job.backend) ? "ready" : "setup_failed") << "\n";
+      ++listed;
+    }
+    std::cout << "workloads " << listed << "\n";
+    return listed == 0 ? 1 : 0;
+  }
 
   std::ofstream summary(output / "results.json");
   std::ofstream csv(output / "results.csv");
@@ -610,40 +917,110 @@ int main(int argc, char** argv) {
   csv << "run_id,timestamp,status,operation,security_level,backend,batch_size,timing_scope,randomness_included,"
          "randomness_policy,sample_count,failed_operations,mean_latency_ns,throughput_ops_per_sec\n";
   bool first = true;
-  smaug::ComputeWorkspace warm;
   std::size_t ran = 0;
-  for (const Job& job : jobs) {
+  std::size_t expected = 0;
+  const int repetition_count = std::max(1, repetitions);
+  const std::string meta_text = meta.str();
+  auto emit_raw = [&](const Job& job, int repetition, const std::string& scope, std::size_t index, double wall,
+                      double kernel, double h2d, double d2h, bool ok, std::size_t executions, std::size_t completed) {
+    raw << "{\"run_id\":\"" << run_id << "\",\"security_level\":" << smaug::parameters_for(job.level).security_level
+        << ",\"operation\":\"" << job.operation << "\",\"backend\":\"" << smaug::backend_name(job.backend)
+        << "\",\"batch_size\":" << job.batch << ",\"sample_index\":" << index << ",\"repetition_index\":" << repetition
+        << ",\"timing_scope\":\"" << scope << "\",\"wall_ns\":" << static_cast<std::uint64_t>(wall)
+        << ",\"kernel_ns\":" << static_cast<std::uint64_t>(kernel) << ",\"h2d_ns\":" << static_cast<std::uint64_t>(h2d)
+        << ",\"d2h_ns\":" << static_cast<std::uint64_t>(d2h)
+        << ",\"batch_executions\":" << executions
+        << ",\"completed_operations\":" << completed << ",\"status\":\"" << (ok ? "ok" : "failed")
+        << "\"}\n";
+  };
+  if (context_attempted) {
+    Job context_job;
+    context_job.group = "runtime";
+    context_job.operation = "cuda_context_init";
+    context_job.backend = smaug::Backend::CudaDense;
+    context_job.randomness_included = false;
+    context_job.randomness_policy = "none";
+    context_job.setup_error = context_error;
+    SampleSet context_samples;
+    if (context_ok) {
+      context_samples.wall_ns.push_back(context_ns);
+    } else {
+      context_samples.failed = 1;
+    }
+    write_summary(summary, csv, first, run_id, stamp, context_job, "cuda_context_init", context_samples, meta_text, 0, 1);
+    emit_raw(context_job, 0, "cuda_context_init", 0, context_ok ? context_ns : 0, 0, 0, 0, context_ok,
+             context_ok ? 1 : 0, 0);
+  }
+  for (Job job : jobs) {
     if (!selected(job, group, operation, backend, level, batch)) {
       continue;
     }
-    if (!smaug::backend_available(job.backend)) {
-      std::cout << "unsupported " << job.operation << " " << smaug::backend_name(job.backend) << "\n";
+    ++expected;
+    job.samples = std::max(1, samples);
+    job.max_samples = std::max(job.samples, max_samples);
+    job.budget = std::chrono::milliseconds(budget_set || job.batch < 512 ? budget_ms : 0);
+    const bool device_backend =
+        job.backend == smaug::Backend::CudaDense || job.backend == smaug::Backend::CudaSparse;
+    if (!smaug::backend_available(job.backend) || !job.setup_ok) {
+      job.setup_error = job.setup_error.empty()
+                            ? (smaug::backend_available(job.backend) ? "setup failed" : "backend unavailable")
+                            : job.setup_error;
+      std::cout << job.setup_error << " " << job.operation << " " << smaug::backend_name(job.backend) << " level "
+                << smaug::parameters_for(job.level).security_level << " batch " << job.batch << "\n";
+      SampleSet empty;
+      empty.failed = 1;
+      write_summary(summary, csv, first, run_id, stamp, job, "end_to_end_warm", empty, meta_text, 0, repetition_count);
+      emit_raw(job, 0, "end_to_end_warm", 0, 0, 0, 0, 0, false, 0, 0);
+      ++ran;
       continue;
     }
-    const SampleSet samples = measure(job, warm);
-    const std::string meta_text = meta.str();
-    write_summary(summary, csv, first, run_id, stamp, job, "end_to_end_warm", samples, meta_text);
-    if (!samples.kernel_ns.empty()) {
-      write_summary(summary, csv, first, run_id, stamp, job, "kernel_only", samples, meta_text);
-      write_summary(summary, csv, first, run_id, stamp, job, "h2d_transfer", samples, meta_text);
-      write_summary(summary, csv, first, run_id, stamp, job, "d2h_transfer", samples, meta_text);
-    }
-    for (std::size_t i = 0; i < samples.wall_ns.size(); ++i) {
-      raw << "{\"run_id\":\"" << run_id << "\",\"operation\":\"" << job.operation << "\",\"backend\":\""
-          << smaug::backend_name(job.backend) << "\",\"batch_size\":" << job.batch
-          << ",\"wall_ns\":" << static_cast<std::uint64_t>(samples.wall_ns[i]);
-      if (i < samples.kernel_ns.size()) {
-        raw << ",\"kernel_ns\":" << static_cast<std::uint64_t>(samples.kernel_ns[i])
-            << ",\"h2d_ns\":" << static_cast<std::uint64_t>(samples.h2d_ns[i])
-            << ",\"d2h_ns\":" << static_cast<std::uint64_t>(samples.d2h_ns[i]);
+    for (int repetition = 0; repetition < repetition_count; ++repetition) {
+      const Measured measured = measure(job);
+      write_summary(summary, csv, first, run_id, stamp, job, "end_to_end_cold", measured.cold, meta_text, repetition,
+                    repetition_count);
+      write_summary(summary, csv, first, run_id, stamp, job, "end_to_end_warm", measured.warm, meta_text, repetition,
+                    repetition_count);
+      if (device_backend && !measured.warm.kernel_ns.empty()) {
+        write_summary(summary, csv, first, run_id, stamp, job, "kernel_only", measured.warm, meta_text, repetition,
+                      repetition_count);
+        write_summary(summary, csv, first, run_id, stamp, job, "h2d_transfer", measured.warm, meta_text, repetition,
+                      repetition_count);
+        write_summary(summary, csv, first, run_id, stamp, job, "d2h_transfer", measured.warm, meta_text, repetition,
+                      repetition_count);
       }
-      raw << "}\n";
+      auto dump = [&](const SampleSet& set, const std::string& scope) {
+        for (std::size_t i = 0; i < set.wall_ns.size(); ++i) {
+          emit_raw(job, repetition, scope, i, set.wall_ns[i], i < set.kernel_ns.size() ? set.kernel_ns[i] : 0,
+                   i < set.h2d_ns.size() ? set.h2d_ns[i] : 0, i < set.d2h_ns.size() ? set.d2h_ns[i] : 0, true, 1,
+                   job.batch);
+        }
+        for (std::size_t i = 0; i < set.failed; ++i) {
+          emit_raw(job, repetition, scope, set.wall_ns.size() + i, 0, 0, 0, 0, false, 0, 0);
+        }
+      };
+      dump(measured.cold, "end_to_end_cold");
+      dump(measured.warm, "end_to_end_warm");
+      if (device_backend) {
+        for (std::size_t i = 0; i < measured.warm.kernel_ns.size(); ++i) {
+          emit_raw(job, repetition, "kernel_only", i, measured.warm.kernel_ns[i], measured.warm.kernel_ns[i],
+                   measured.warm.h2d_ns[i], measured.warm.d2h_ns[i], true, 0, 0);
+          emit_raw(job, repetition, "h2d_transfer", i, measured.warm.h2d_ns[i], measured.warm.kernel_ns[i],
+                   measured.warm.h2d_ns[i], measured.warm.d2h_ns[i], true, 0, 0);
+          emit_raw(job, repetition, "d2h_transfer", i, measured.warm.d2h_ns[i], measured.warm.kernel_ns[i],
+                   measured.warm.h2d_ns[i], measured.warm.d2h_ns[i], true, 0, 0);
+        }
+      }
+      if (measured.cold.failed + measured.warm.failed != 0) {
+        std::cout << "failed samples " << (measured.cold.failed + measured.warm.failed) << " for " << job.operation
+                  << " " << smaug::backend_name(job.backend) << " batch " << job.batch << " repetition " << repetition
+                  << "\n";
+      }
     }
     ++ran;
-    if (samples.failed != 0) {
-      std::cout << "failed samples " << samples.failed << " for " << job.operation << " "
-                << smaug::backend_name(job.backend) << " batch " << job.batch << "\n";
-    }
+  }
+  if (ran != expected) {
+    std::cout << "workload count mismatch: recorded " << ran << " expected " << expected << "\n";
+    return 1;
   }
   summary << "\n]\n";
   std::cout << "wrote " << output << " (" << ran << " workloads)\n";

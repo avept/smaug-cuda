@@ -1,0 +1,10 @@
+BasedOnStyle: LLVM
+ColumnLimit: 100
+IndentWidth: 2
+AccessModifierOffset: -2
+AllowShortFunctionsOnASingleLine: Inline
+SortIncludes: false
+PointerAlignment: Left
+BreakBeforeBraces: Attach
+NamespaceIndentation: None
+Standard: c++20

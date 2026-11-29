@@ -1,0 +1,106 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "cpu-debug",
+      "displayName": "CPU Debug",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/cpu-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SMAUG_ENABLE_CUDA": "OFF",
+        "SMAUG_BUILD_TESTS": "ON",
+        "SMAUG_BUILD_BENCHMARKS": "OFF",
+        "SMAUG_ENABLE_SANITIZERS": "OFF",
+        "SMAUG_ENABLE_PROFILING": "OFF"
+      }
+    },
+    {
+      "name": "cpu-release",
+      "displayName": "CPU Release",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/cpu-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SMAUG_ENABLE_CUDA": "OFF",
+        "SMAUG_BUILD_TESTS": "ON",
+        "SMAUG_BUILD_BENCHMARKS": "ON",
+        "SMAUG_ENABLE_SANITIZERS": "OFF",
+        "SMAUG_ENABLE_PROFILING": "OFF"
+      }
+    },
+    {
+      "name": "cpu-sanitizer",
+      "displayName": "CPU Sanitizers",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/cpu-sanitizer",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "SMAUG_ENABLE_CUDA": "OFF",
+        "SMAUG_BUILD_TESTS": "ON",
+        "SMAUG_BUILD_BENCHMARKS": "OFF",
+        "SMAUG_ENABLE_SANITIZERS": "ON",
+        "SMAUG_ENABLE_PROFILING": "OFF"
+      }
+    },
+    {
+      "name": "cpu-profiling",
+      "displayName": "CPU Profiling",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/cpu-profiling",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "SMAUG_ENABLE_CUDA": "OFF",
+        "SMAUG_BUILD_TESTS": "OFF",
+        "SMAUG_BUILD_BENCHMARKS": "ON",
+        "SMAUG_ENABLE_SANITIZERS": "OFF",
+        "SMAUG_ENABLE_PROFILING": "ON"
+      }
+    },
+    {
+      "name": "cuda-release",
+      "displayName": "CUDA Release",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/cuda-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SMAUG_ENABLE_CUDA": "ON",
+        "SMAUG_BUILD_TESTS": "ON",
+        "SMAUG_BUILD_BENCHMARKS": "ON",
+        "SMAUG_ENABLE_SANITIZERS": "OFF",
+        "SMAUG_ENABLE_PROFILING": "OFF",
+        "CMAKE_CUDA_ARCHITECTURES": "native"
+      }
+    },
+    {
+      "name": "cuda-profiling",
+      "displayName": "CUDA Profiling",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/cuda-profiling",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "SMAUG_ENABLE_CUDA": "ON",
+        "SMAUG_BUILD_TESTS": "ON",
+        "SMAUG_BUILD_BENCHMARKS": "ON",
+        "SMAUG_ENABLE_SANITIZERS": "OFF",
+        "SMAUG_ENABLE_PROFILING": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "native"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "cpu-debug", "configurePreset": "cpu-debug" },
+    { "name": "cpu-release", "configurePreset": "cpu-release" },
+    { "name": "cpu-sanitizer", "configurePreset": "cpu-sanitizer" },
+    { "name": "cpu-profiling", "configurePreset": "cpu-profiling" },
+    { "name": "cuda-release", "configurePreset": "cuda-release" },
+    { "name": "cuda-profiling", "configurePreset": "cuda-profiling" }
+  ],
+  "testPresets": [
+    { "name": "cpu-debug", "configurePreset": "cpu-debug", "output": { "outputOnFailure": true } },
+    { "name": "cpu-release", "configurePreset": "cpu-release", "output": { "outputOnFailure": true } },
+    { "name": "cpu-sanitizer", "configurePreset": "cpu-sanitizer", "output": { "outputOnFailure": true } },
+    { "name": "cuda-release", "configurePreset": "cuda-release", "output": { "outputOnFailure": true } }
+  ]
+}

@@ -116,10 +116,10 @@ void write_row(std::ostream& json, std::ostream& csv, bool& json_first, const st
 }
 
 template <typename Fn>
-Stats measure(Fn&& fn, int minimum_samples = 5) {
+Stats measure(Fn&& fn, int minimum_samples = 5, std::chrono::milliseconds budget = std::chrono::seconds(1)) {
   fn();
   std::vector<double> samples;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  const auto deadline = std::chrono::steady_clock::now() + budget;
   do {
     const auto start = std::chrono::steady_clock::now();
     fn();
@@ -167,7 +167,7 @@ void research_export(const std::filesystem::path& directory) {
   const smaug::Backend backends[] = {smaug::Backend::CpuDense, smaug::Backend::CpuSparse, smaug::Backend::CudaDense,
                                     smaug::Backend::CudaSparse};
   const smaug::Level levels[] = {smaug::Level::Smaug128, smaug::Level::Smaug192, smaug::Level::Smaug256};
-  const std::size_t batches[] = {1, 8, 32};
+  const std::size_t batches[] = {1, 8, 32, 128, 512, 1024, 4096, 16384};
   for (smaug::Backend backend : backends) {
     if (!smaug::backend_available(backend)) {
       continue;
@@ -226,6 +226,8 @@ void research_export(const std::filesystem::path& directory) {
           }
           unsigned counter_ = 1;
         } randomness;
+        const auto budget = batch >= 512 ? std::chrono::milliseconds(0) : std::chrono::seconds(1);
+        const int samples = batch >= 512 ? 2 : 3;
         const auto batch_stats = measure(
             [&] {
               randomness.counter_ = 1;
@@ -234,7 +236,7 @@ void research_export(const std::filesystem::path& directory) {
                 consume(made.value().front().public_key.bytes[0]);
               }
             },
-            3);
+            samples, budget);
         const double throughput =
             batch_stats.mean > 0 ? (static_cast<double>(batch) * 1.0e9 / batch_stats.mean) : 0;
         write_row(json, csv, json_first, "kem_keygen_batch", level, backend, batch, "end_to_end_warm", batch_stats,

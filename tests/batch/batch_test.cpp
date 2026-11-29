@@ -38,7 +38,7 @@ TEST(Batch, EmptyAndScalarEquivalence) {
 }
 
 TEST(Batch, OddSizesAndDecapsulation) {
-  const std::size_t sizes[] = {0, 3, 7};
+  const std::size_t sizes[] = {0, 3, 7, 31, 33};
   for (std::size_t size : sizes) {
     CounterRandom randomness;
     auto keys = smaug::keygen_batch(smaug::Level::Smaug128, smaug::Backend::CpuSparse, size, randomness);

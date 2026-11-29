@@ -1,4 +1,11 @@
 build/
+.venv/
+pk.bin
+sk.bin
+ct.bin
+ss.bin
+ss1.bin
+ss2.bin
 build-*/
 cmake-build-*/
 out/

@@ -80,16 +80,25 @@ Secret keys and shared secrets are written only to the requested files.
 Official responses live in `tests/kat/vectors`. The suite checks their SHA-256 checksums and runs all 100 cases for every backend that the build can execute. CUDA cases are skipped, and reported as skipped, when the toolkit or a device is absent.
 
 ```bash
+export PATH="/usr/local/cuda/bin:${PATH}"
+export CUDA_PATH="/usr/local/cuda"
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 ./build/cuda-release/smaug_bench --research --output results/raw/cuda
-./build/cuda-release/smaug_bench --research --group all --output results/raw/full
+./build/cuda-release/smaug_bench --research --group all --samples 5 --repetitions 1 --budget-ms 1000 --output results/raw/full
 ./build/cuda-release/smaug_bench --research --group batch --level 1 --backend cuda-sparse --batch 32 --output results/raw/one
 python3 scripts/plot_results.py results/raw/cuda/results.json results/figures
-PATH="$HOME/.local/cuda-12.8/bin:$PATH" bash scripts/profile_gpu.sh
+bash scripts/profile_gpu.sh
 ```
 
-`--group summary` is the default and keeps the run small. `--group all` runs every operation, level, backend, and batch size. `--group` accepts `arith`, `sampling`, `primitive`, `kem`, and `batch`. A directory that already contains `results.json` is not overwritten; the run is stored in a new subdirectory. Raw samples are `samples.jsonl`. Summaries are `results.json` and `results.csv`. Percentile p95 is omitted below 20 samples and p99 below 100 samples.
+`--group summary` is the default and keeps the run small: level 1, and batch sizes 1 and 32 for batch jobs, plus arithmetic, sampling, and primitive jobs. `--group all` runs every supported workload: three security levels, four backends, PKE key generation, encryption, and decryption, KEM key generation, encapsulation, and decapsulation, and KEM batch sizes 1, 8, 32, 128, 512, 1024, 4096, and 16384. `--group` also accepts `arith`, `sampling`, `primitive`, `pke`, `kem`, and `batch`.
 
-Raw measurements stay under `results/raw/<run>/`. The plotting script does not draw conclusions.
+`poly_mul_ternary` is one dense polynomial times one ternary polynomial on every backend. `poly_mul_dense` is the separate dense-by-dense product and is only defined for the dense backends. `matrix_vector` remains a rank-2 matrix-vector product. Decapsulation batch jobs repeat one ciphertext so the batch size is the number of decapsulations; the shared secret is checked before timing. A setup failure is written as a failed workload.
+
+`--samples` is the number of warm timing samples (default 5). `--repetitions` repeats the whole cold-then-warm series and is not another name for a sample. `--budget-ms` lets a small workload collect extra samples up to `--max-samples` (default 30). Batches of 512 and larger stay at `--samples` unless `--budget-ms` is passed. p95 is omitted below 20 samples and p99 below 100 samples. `end_to_end_cold` is the measured first call on a fresh workspace. It is not an unmeasured warm-up. `cuda_context_init` is the earlier measured CUDA stream creation, when a device is present. Kernel and transfer rows are device intervals from the warm samples. They are not wall-clock time and are not added into it.
+
+Each `samples.jsonl` row has the run id, security level, operation, backend, batch size, sample index, repetition index, timing scope, and the measured values. `batch_executions` counts finished batch calls. `completed_operations` counts cryptographic operations inside end-to-end rows. Component rows leave those counts at zero so they are not added twice. A directory that already contains `results.json` is not overwritten; the run is stored in a new subdirectory.
+
+`scripts/profile_gpu.sh` uses `CUDA_PATH` or `/usr/local/cuda`, profiles `poly_mul_ternary` on `cuda-sparse`, and keeps the report only when the tool exits 0 and the report file is non-empty. Nsight timings are not benchmark results. Raw measurements stay under `results/raw/<run>/`. The plotting script does not draw conclusions.
 
 ## Layout
 

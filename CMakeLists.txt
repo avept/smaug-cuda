@@ -138,8 +138,11 @@ if(SMAUG_BUILD_BENCHMARKS)
   set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
   set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(googlebenchmark)
+  configure_file(src/build_info.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info.hpp @ONLY)
   add_executable(smaug_bench benchmarks/bench_main.cpp)
   target_link_libraries(smaug_bench PRIVATE smaug benchmark::benchmark)
+  target_include_directories(smaug_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+                                                 ${CMAKE_CURRENT_BINARY_DIR}/generated)
   target_compile_definitions(smaug_bench PRIVATE SMAUG_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 endif()
 

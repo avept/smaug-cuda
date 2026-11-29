@@ -35,6 +35,12 @@ Status inner_p_batch(Backend backend, const std::vector<PolyP>& polys, const std
 Status round_polynomials_q(Backend backend, const std::vector<PolyQ>& input, std::vector<PolyP>& output);
 Status round_polynomials_p(Backend backend, const std::vector<PolyP>& input, std::vector<PolyT>& output);
 
+// One dense polynomial times one ternary polynomial. All backends use the same operand.
+Status multiply_dense_by_ternary(Backend backend, const PolyQ& factor, const SparsePoly& ternary, PolyQ& out);
+
+// Dense-by-dense schoolbook. Supported on cpu-dense and cuda-dense.
+Status multiply_dense_by_dense(Backend backend, const PolyQ& left, const PolyQ& right, PolyQ& out);
+
 // Test hook. Zero restores the memory-and-grid chunk limit.
 void set_test_batch_chunk_jobs(std::size_t jobs);
 

@@ -26,6 +26,7 @@ Status inner_p_cuda(Backend backend, const std::vector<PolyP>& vector, const std
                     PolyP& out);
 Status inner_q_cuda(Backend backend, const std::vector<PolyQ>& vector, const std::vector<SparsePoly>& sparse,
                     PolyQ& out);
+Status dense_poly_product_cuda(const PolyQ& left, const PolyQ& right, PolyQ& out);
 Status matvec_q_batch_cuda(Backend backend, const std::vector<PolyQ>& matrices,
                            const std::vector<SparsePoly>& vectors, std::size_t jobs, std::size_t rank,
                            std::vector<PolyQ>& out, bool transpose);
@@ -63,6 +64,49 @@ bool overflows(std::size_t a, std::size_t b) { return b != 0 && a > std::numeric
 }  // namespace
 
 void set_test_batch_chunk_jobs(std::size_t jobs) { g_test_chunk_jobs = jobs; }
+
+Status multiply_dense_by_ternary(Backend backend, const PolyQ& factor, const SparsePoly& ternary, PolyQ& out) {
+  if (!backend_available(backend)) {
+    return Status::failure(Errc::BackendUnavailable, std::string(backend_name(backend)));
+  }
+  if (backend == Backend::CpuDense) {
+    out = poly_mul_schoolbook(factor, sparse_to_dense<kModulusQ>(ternary));
+    return Status::success();
+  }
+  if (backend == Backend::CpuSparse) {
+    out = poly_mul_sparse(factor, ternary);
+    return Status::success();
+  }
+  std::vector<PolyQ> product;
+  const Status status =
+      matvec_q_batch(backend, std::vector<PolyQ>{factor}, std::vector<SparsePoly>{ternary}, 1, 1, product, false);
+  if (!status.ok()) {
+    return status;
+  }
+  if (product.size() != 1) {
+    return Status::failure(Errc::CryptoFailure, "ternary product did not return one polynomial");
+  }
+  out = std::move(product.front());
+  return Status::success();
+}
+
+Status multiply_dense_by_dense(Backend backend, const PolyQ& left, const PolyQ& right, PolyQ& out) {
+  if (backend == Backend::CpuSparse || backend == Backend::CudaSparse) {
+    return Status::failure(Errc::Unsupported, "dense-by-dense multiplication is not a sparse-backend workload");
+  }
+  if (!backend_available(backend)) {
+    return Status::failure(Errc::BackendUnavailable, std::string(backend_name(backend)));
+  }
+  if (backend == Backend::CpuDense) {
+    out = poly_mul_schoolbook(left, right);
+    return Status::success();
+  }
+#if defined(SMAUG_ENABLE_CUDA)
+  return dense_poly_product_cuda(left, right, out);
+#else
+  return Status::failure(Errc::BackendUnavailable, std::string(backend_name(backend)));
+#endif
+}
 
 void last_device_times(double& h2d_ns, double& kernel_ns, double& d2h_ns) {
   if (ComputeWorkspace* workspace = current_workspace()) {

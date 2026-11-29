@@ -166,3 +166,44 @@ TEST(BatchArithmetic, CudaMatchesCpu) {
     EXPECT_EQ(cpu_dense[i].coeffs, gpu_dense[i].coeffs);
   }
 }
+
+TEST(BatchArithmetic, TernaryAndDenseProductsMatch) {
+  smaug::PolyQ left;
+  smaug::PolyQ right;
+  for (std::size_t i = 0; i < smaug::kDegree; ++i) {
+    left.coeffs[i] = static_cast<std::uint16_t>((i * 17 + 3) % smaug::kModulusQ);
+    right.coeffs[i] = static_cast<std::uint16_t>((i * 13 + 9) % smaug::kModulusQ);
+  }
+  std::array<std::int8_t, smaug::kDegree> signs{};
+  for (int i = 0; i < 32; ++i) {
+    signs[static_cast<std::size_t>(i * 7 % 256)] = i % 2 == 0 ? 1 : -1;
+  }
+  int weight = 0;
+  for (auto sign : signs) {
+    weight += sign != 0;
+  }
+  smaug::SparsePoly sparse;
+  ASSERT_TRUE(smaug::sparse_from_signed(signs, static_cast<std::size_t>(weight), sparse));
+  const smaug::PolyQ ternary = smaug::poly_mul_sparse(left, sparse);
+  const smaug::PolyQ dense = smaug::poly_mul_schoolbook(left, right);
+  const smaug::Backend backends[] = {smaug::Backend::CpuDense, smaug::Backend::CpuSparse, smaug::Backend::CudaDense,
+                                    smaug::Backend::CudaSparse};
+  for (smaug::Backend backend : backends) {
+    if (!smaug::backend_available(backend)) {
+      continue;
+    }
+    smaug::PolyQ product;
+    ASSERT_TRUE(smaug::multiply_dense_by_ternary(backend, left, sparse, product).ok());
+    EXPECT_EQ(product.coeffs, ternary.coeffs);
+  }
+  for (smaug::Backend backend : {smaug::Backend::CpuDense, smaug::Backend::CudaDense}) {
+    if (!smaug::backend_available(backend)) {
+      continue;
+    }
+    smaug::PolyQ product;
+    ASSERT_TRUE(smaug::multiply_dense_by_dense(backend, left, right, product).ok());
+    EXPECT_EQ(product.coeffs, dense.coeffs);
+  }
+  smaug::PolyQ rejected;
+  EXPECT_FALSE(smaug::multiply_dense_by_dense(smaug::Backend::CpuSparse, left, right, rejected).ok());
+}

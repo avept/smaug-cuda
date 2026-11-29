@@ -544,4 +544,31 @@ Status round_polynomials_p_cuda(const std::vector<PolyP>& input, std::vector<Pol
   }
 }
 
+Status dense_poly_product_cuda(const PolyQ& left, const PolyQ& right, PolyQ& out) {
+  try {
+    std::vector<std::uint16_t> lhs(left.coeffs.begin(), left.coeffs.end());
+    std::vector<std::uint16_t> rhs(right.coeffs.begin(), right.coeffs.end());
+    ActiveDevice device;
+    ComputeWorkspace& ws = device.ws;
+    void* left_ptr = ws.ensure_buffer(0, lhs.size() * sizeof(std::uint16_t));
+    void* right_ptr = ws.ensure_buffer(3, rhs.size() * sizeof(std::uint16_t));
+    void* output_ptr = ws.ensure_buffer(4, kDegree * sizeof(std::uint16_t));
+    upload(ws, left_ptr, lhs.data(), lhs.size() * sizeof(std::uint16_t));
+    upload(ws, right_ptr, rhs.data(), rhs.size() * sizeof(std::uint16_t));
+    check_cuda(cudaEventRecord(event_of(ws, 0), stream_of(ws)), "cudaEventRecord");
+    dense_matvec_kernel<<<dim3(1, 1), 256, 0, stream_of(ws)>>>(
+        static_cast<const std::uint16_t*>(left_ptr), static_cast<const std::uint16_t*>(right_ptr),
+        static_cast<std::uint16_t*>(output_ptr), 1, 0, kModulusQ, 1);
+    finish_kernel(ws);
+    std::vector<std::uint16_t> host(kDegree);
+    download(ws, host.data(), output_ptr, host.size() * sizeof(std::uint16_t));
+    for (std::size_t i = 0; i < kDegree; ++i) {
+      out.coeffs[i] = host[i];
+    }
+    return Status::success();
+  } catch (const CryptoFailure& failure) {
+    return Status::failure(Errc::CryptoFailure, failure.what());
+  }
+}
+
 }  // namespace smaug
